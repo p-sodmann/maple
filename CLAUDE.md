@@ -62,6 +62,20 @@ deletes the duplicate `images` rows the 60-second scanner minted from the orphan
 stopped — the scanner is what mints those rows, and one landing mid-repair puts a fresh
 ghost behind the one just removed. See `maple_db::repair`.
 
+### macOS app bundle
+
+```sh
+./scripts/bundle-macos.sh                      # release build → /Applications/Maple.app
+./scripts/bundle-macos.sh --out target/bundle  # somewhere else
+```
+
+The CPU build links onnxruntime statically, so the bundle is just the binary, an
+`Info.plist` (version from `[workspace.package]`) and an ad-hoc signature. The
+`NSLocalNetworkUsageDescription`/`NSBonjourServices` keys are load-bearing: without
+them macOS local-network privacy can silently block sync discovery. Drop a
+`assets/Maple.icns` in and it is picked up. Data lives in `config_dir()`, so
+reinstalling never touches the library.
+
 ### Dependency updates
 
 ```sh
