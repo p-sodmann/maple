@@ -743,6 +743,12 @@ fn decoded<'a>(cache: &'a mut Vec<Decoded>, path: &Path) -> Option<&'a Decoded> 
         cache.push(d);
         return cache.last();
     }
+    // A photo on an attached phone is fetched on first zoom; for a folder
+    // this is a no-op.
+    if let Err(e) = crate::device_source::ensure_local(path) {
+        tracing::warn!(target: "maple::import::tournament", "fetch {path:?}: {e:#}");
+        return None;
+    }
     let (rgb, w, h) = match maple_import::preview::render_to_rgb(path, MAX_SOURCE_PX) {
         Ok(v) => v,
         Err(e) => {

@@ -743,6 +743,40 @@ single binary; the backend is fixed at compile time.
   deliberately *not* applied on top. Two consumers special-case it: the AI describer
   transcodes to JPEG (vision endpoints reject HEIC) and rotation refuses it (patching EXIF
   would change nothing). A Live Photo's `.MOV` and `.AAE` sidecars are not scanned.
+- **Attached phones and cameras** (`maple-device`, `maple-ui/src/device_source.rs`): an
+  iPhone over USB is never a volume — it speaks PTP, and on macOS the only way in is
+  ImageCaptureCore (`objc2-image-capture-core`). Cameras in PTP mode arrive the same way.
+  Other platforms get a stub that lists nothing. Four rules that are easy to break:
+  - **Every Objective-C call runs on the main dispatch queue, and every object lives in
+    a main-thread `thread_local`.** Worker threads post closures and wait on plain Rust
+    state behind a condvar, which is what makes `Session` `Send + Sync` with no
+    `unsafe impl Send`. So **never block the UI thread on it**: it would wait on work
+    queued behind itself. And the main *run loop* has to be running, not just the
+    queue drained — ImageCaptureCore delivers through it, and under `dispatch_main()`
+    nothing arrives at all. The app gets that from winit; the `devices` example runs
+    `NSRunLoop::mainRunLoop().run()`.
+  - **Headers are not implementations.** `requestContentsAuthorizationWithCompletion:`
+    is in the bindings on every platform but missing on macOS, and sending a missing
+    selector aborts the process. Check `respondsToSelector:` before any API that might
+    be iOS-only.
+  - **A locked iPhone is a wait, not an error.** It refuses `requestOpenSession` with
+    "Please unlock" while `isAccessRestrictedAppleDevice` is true. The open is retried
+    once the restriction lifts, and the timeout clock stops while a person is needed.
+  - **`ICMediaPresentation::OriginalAssets`, always.** The default hands out JPEGs
+    transcoded from the HEIC originals. The hash has to name the bytes the phone holds,
+    or a re-import, or another machine, would see different files.
+  The import window is built around a folder, so a device gets a **staging folder**
+  (`config_dir()/devices/<id>/`) that stands in for it. The phone's records
+  (`.maple_seen.bin`, `.maple_previews.bin`) live there, and each catalog entry sits at
+  its on-phone path. **The scan never stages.** It reads each photo into memory
+  (`read_from_device`), so a 30 GB camera roll does not need 30 GB free. Copying, zooming,
+  the 1200 px fit render and preview recovery stage originals **on demand** through
+  `device_source::ensure_local`, a no-op for folders, so call it before opening any
+  original. Staged originals are deleted when the last `Arc<Staging>` goes; a copy in
+  flight holds one. The records stay. The **preview-cache key comes from the catalog**
+  (`PreviewKey::new` with the device's size and mtime), not from a `stat`, which is
+  what lets a rescan of the same phone download only photos it has never seen.
+  Rotation is refused for device photos, because it would rewrite only the staged copy.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database

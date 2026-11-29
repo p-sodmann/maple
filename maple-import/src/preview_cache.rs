@@ -89,19 +89,22 @@ impl PreviewKey {
             parts.push(part.as_os_str().to_str()?);
         }
         let meta = std::fs::metadata(path).ok()?;
-        let modified = meta.modified().ok()?;
+        Some(Self::new(parts.join("/"), meta.len(), meta.modified().ok()?))
+    }
+
+    /// Describe a file from facts already in hand rather than a `stat` —
+    /// an attached phone's catalog, which knows each file's size and
+    /// modification time without any of them being on this disk.
+    ///
+    /// `rel_path` is `/`-separated, relative to the cached directory.
+    pub fn new(rel_path: String, size: u64, modified: std::time::SystemTime) -> Self {
         let (mtime_secs, mtime_nanos) = match modified.duration_since(std::time::UNIX_EPOCH) {
             Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
             // Before 1970. Vanishingly rare, but it must not wrap into a
             // key that collides with a real one.
             Err(e) => (-(e.duration().as_secs() as i64), e.duration().subsec_nanos()),
         };
-        Some(Self {
-            rel_path: parts.join("/"),
-            size: meta.len(),
-            mtime_secs,
-            mtime_nanos,
-        })
+        Self { rel_path, size, mtime_secs, mtime_nanos }
     }
 
     fn same_file_as(&self, other: &Self) -> bool {

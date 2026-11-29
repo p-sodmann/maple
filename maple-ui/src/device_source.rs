@@ -1,0 +1,251 @@
+//! An attached phone or camera as an import source.
+//!
+//! The import window is built around a *folder*: the medium's records
+//! (`.maple_seen.bin`, `.maple_previews.bin`) live at its root, every photo
+//! is a path under it, and copying, zooming and the tournament all open
+//! files by path. An iPhone over USB has none of that — it is a catalog and
+//! a way to ask for bytes ([`maple_device::Session`]).
+//!
+//! So the device is given a **staging folder** that stands in for it
+//! (`config_dir()/devices/<device-id>/`), with each catalog entry at the
+//! path it has on the phone (`DCIM/100APPLE/IMG_0001.HEIC`). Everything
+//! downstream keeps working on paths, and three rules keep that folder
+//! from becoming a second copy of the camera roll:
+//!
+//! - **The scan never stages.** The reader pulls each photo into memory,
+//!   hashes it and makes its canonical preview — exactly what it does with
+//!   a card — and nothing lands on disk. ([`Staging::read`].)
+//! - **Everything else stages on demand.** Copying, a zoom and the 1200 px
+//!   fit render need a real file, so they call [`ensure_local`] first,
+//!   which downloads that one original if it is not there yet.
+//! - **Originals are temporary, records are not.** When the last holder of
+//!   a [`Staging`] lets go (the window closed, or a new scan replaced it),
+//!   the originals it downloaded are deleted. The dotfile records stay, so
+//!   the phone remembers what was imported and skipped — and because the
+//!   preview cache is keyed by the *catalog's* size and modification time
+//!   ([`Staging::key_for`]) rather than by a `stat` of a staged copy, the
+//!   next scan of the same phone downloads only photos it has never seen.
+//!
+//! The active staging is process-wide, like `remote::RemoteBlobs`, because
+//! the threads that need it (copy, zoom renderer, preview recovery) are
+//! spawned from many places and only ever hold a path.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long one chunk of a download may take before the device is presumed
+/// gone. Generous: a USB 2 iPhone moves ~30 MB/s, and a chunk is 8 MB.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+static ACTIVE: Mutex<Option<Arc<Staging>>> = Mutex::new(None);
+
+/// Bumped whenever the active staging is replaced or dropped, so a scan
+/// worker can tell it has been abandoned (window closed, new scan) and stop
+/// pulling photos off a phone nobody is looking at any more.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Where `device`'s staging folder lives. Stable per device, so its records
+/// carry from one import to the next.
+pub fn staging_root(device: &maple_device::DeviceInfo) -> PathBuf {
+    maple_state::config_dir().join("devices").join(&device.id)
+}
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
+/// Make `staging` the source every path-based helper resolves against.
+pub fn activate(staging: Arc<Staging>) {
+    let previous = lock().replace(staging);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    drop(previous);
+}
+
+/// Let go of the active staging. Its originals are deleted once every
+/// thread still using it (a copy in flight, say) has finished.
+pub fn deactivate() {
+    let previous = lock().take();
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    drop(previous);
+}
+
+/// The active staging, for a thread that is about to use it for a while
+/// and must keep its files alive meanwhile (a copy).
+pub fn active() -> Option<Arc<Staging>> {
+    lock().clone()
+}
+
+/// Make sure `path` exists on disk before it is opened.
+///
+/// A no-op for anything that is not under the active staging folder, so it
+/// can be called unconditionally in front of every open of an original.
+pub fn ensure_local(path: &Path) -> anyhow::Result<()> {
+    let Some(staging) = active() else { return Ok(()) };
+    if !path.starts_with(&staging.root) {
+        return Ok(());
+    }
+    staging.ensure_local(path, READ_TIMEOUT)
+}
+
+/// Whether `path` belongs to the active device rather than to a folder —
+/// for the few operations that would only change a staged copy (rotation).
+pub fn is_device_path(path: &Path) -> bool {
+    active().is_some_and(|s| path.starts_with(&s.root))
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Option<Arc<Staging>>> {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One device's catalog laid out under its staging folder.
+pub struct Staging {
+    root: PathBuf,
+    session: maple_device::Session,
+    /// Staging path → index into `session.files()`.
+    by_path: HashMap<PathBuf, usize>,
+    /// Originals this staging downloaded — and only these are deleted when
+    /// it goes, so a newer staging of the same phone keeps its own.
+    staged: Mutex<Vec<PathBuf>>,
+}
+
+impl Staging {
+    pub fn new(session: maple_device::Session) -> anyhow::Result<Self> {
+        let root = staging_root(session.device());
+        std::fs::create_dir_all(&root)?;
+        let by_path = session
+            .files()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (root.join(&f.rel_path), i))
+            .collect();
+        Ok(Self { root, session, by_path, staged: Mutex::new(Vec::new()) })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn device(&self) -> &maple_device::DeviceInfo {
+        self.session.device()
+    }
+
+    /// The device's photos grouped exactly as a scan of the same files on
+    /// disk would group them, at their staging paths.
+    pub fn groups(&self) -> Vec<maple_import::ImageGroup> {
+        let files = self
+            .session
+            .files()
+            .iter()
+            .map(|f| maple_import::ImageFile { path: self.root.join(&f.rel_path), size: f.size })
+            .filter(|f| maple_import::is_supported_image(&f.path))
+            .collect();
+        maple_import::group_files(files)
+    }
+
+    /// The preview-cache key for `path`, from the catalog — no file needed.
+    pub fn key_for(&self, path: &Path) -> Option<maple_import::PreviewKey> {
+        let f = &self.session.files()[*self.by_path.get(path)?];
+        Some(maple_import::PreviewKey::new(f.rel_path.clone(), f.size, f.modified?))
+    }
+
+    /// Read `path` straight off the device into memory.
+    pub fn read(&self, path: &Path, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+        let index = self.index_of(path)?;
+        self.session.read(index, timeout)
+    }
+
+    /// Download `path` into the staging folder unless it is already there.
+    pub fn ensure_local(&self, path: &Path, timeout: Duration) -> anyhow::Result<()> {
+        let index = self.index_of(path)?;
+        let remote = &self.session.files()[index];
+        if std::fs::metadata(path).is_ok_and(|m| m.len() == remote.size) {
+            return Ok(());
+        }
+        let bytes = self.session.read(index, timeout)?;
+        let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no parent: {}", path.display()))?;
+        std::fs::create_dir_all(dir)?;
+        // A unique dot-prefixed scratch name: two threads may fetch the same
+        // photo at once (a zoom and a copy), and neither must ever see the
+        // other's half-written file under the real name.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let tmp = dir.join(format!(
+            ".{}.{}.part",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("photo"),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp, &bytes)?;
+        // The phone's own timestamp, so a copy into the library carries the
+        // capture-era mtime rather than the moment it crossed the cable.
+        if let Some(modified) = remote.modified
+            && let Ok(f) = std::fs::File::options().write(true).open(&tmp)
+        {
+            let _ = f.set_modified(modified);
+        }
+        std::fs::rename(&tmp, path)?;
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn index_of(&self, path: &Path) -> anyhow::Result<usize> {
+        self.by_path
+            .get(path)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("{} is not on {}", path.display(), self.device().name))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let staged = std::mem::take(self.staged.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if staged.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        // Off whichever thread dropped it last — that may be the UI thread.
+        std::thread::spawn(move || {
+            let n = staged.len();
+            for path in &staged {
+                let _ = std::fs::remove_file(path);
+            }
+            remove_empty_dirs(&root);
+            tracing::debug!("removed {n} staged originals under {}", root.display());
+        });
+    }
+}
+
+/// Remove directories left empty under `root` (not `root` itself, which
+/// holds the records).
+fn remove_empty_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty_dirs(&path);
+            let _ = std::fs::remove_dir(&path); // fails unless empty, by design
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_dirs_go_and_records_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("DCIM/100APPLE")).unwrap();
+        std::fs::create_dir_all(root.join("DCIM/101APPLE")).unwrap();
+        std::fs::write(root.join("DCIM/101APPLE/IMG_0001.HEIC"), b"x").unwrap();
+        std::fs::write(root.join(".maple_seen.bin"), b"record").unwrap();
+
+        remove_empty_dirs(root);
+
+        assert!(!root.join("DCIM/100APPLE").exists());
+        assert!(root.join("DCIM/101APPLE/IMG_0001.HEIC").exists());
+        assert!(root.join(".maple_seen.bin").exists());
+    }
+}

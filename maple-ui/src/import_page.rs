@@ -7,11 +7,12 @@
 //! Called from `lib.rs` during startup — see [`crate::AppCtx`] for the shared
 //! handles these functions clone out of.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::{import, AppCtx, AppWindow, ImportLocation};
 
@@ -20,6 +21,11 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
     // Shared source-path state for the embedded picker.
     let import_source: Rc<RefCell<std::path::PathBuf>> =
         Rc::new(RefCell::new(std::path::PathBuf::new()));
+    // Set instead of `import_source` when an attached device is chosen.
+    let import_device: Rc<RefCell<Option<maple_device::DeviceInfo>>> =
+        Rc::new(RefCell::new(None));
+
+    wire_devices(window, ctx, &import_source, &import_device);
 
     // Build the initial location lists.
     window.on_import_page_shown({
@@ -40,6 +46,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
     window.on_import_browse({
         let w = ctx.window.clone();
         let source = import_source.clone();
+        let device = import_device.clone();
         move || {
             let picked = rfd::FileDialog::new()
                 .set_title("Choose source folder")
@@ -48,6 +55,12 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
                 let name = folder_display_name(&path);
                 let path_str = path.to_string_lossy().into_owned();
                 *source.borrow_mut() = path;
+                if device.borrow_mut().take().is_some() {
+                    if let Some(win) = w.upgrade() {
+                        win.set_import_source_is_device(false);
+                    }
+                    refresh_devices(&w, None);
+                }
                 if let Some(w) = w.upgrade() {
                     w.set_import_source_name(SharedString::from(name));
                     w.set_import_source_path(SharedString::from(path_str));
@@ -60,8 +73,15 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
     window.on_import_clear({
         let w = ctx.window.clone();
         let source = import_source.clone();
+        let device = import_device.clone();
         move || {
             *source.borrow_mut() = std::path::PathBuf::new();
+            if device.borrow_mut().take().is_some() {
+                if let Some(win) = w.upgrade() {
+                    win.set_import_source_is_device(false);
+                }
+                refresh_devices(&w, None);
+            }
             if let Some(w) = w.upgrade() {
                 w.set_import_source_path(SharedString::default());
                 w.set_import_source_name(SharedString::default());
@@ -74,6 +94,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         let w = ctx.window.clone();
         let db = ctx.db.clone();
         let source = import_source.clone();
+        let device = import_device.clone();
         let settings = maple_state::Settings::load();
         let dirs = KnownDirs::from_os();
         move |id| {
@@ -86,6 +107,10 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
 
             if let Some(loc) = locs.iter().find(|l| l.id == id.as_str()) {
                 *source.borrow_mut() = std::path::PathBuf::from(loc.path.as_str());
+                if device.borrow_mut().take().is_some() {
+                    w.set_import_source_is_device(false);
+                    refresh_devices(&w.as_weak(), None);
+                }
                 w.set_import_source_name(loc.name.clone().into());
                 w.set_import_source_path(loc.path.clone().into());
                 w.set_import_source_count(loc.count);
@@ -129,8 +154,14 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
     window.on_import_start_scan({
         let db = ctx.db.clone();
         let source = import_source.clone();
+        let device = import_device.clone();
         let w = ctx.window.clone();
         move || {
+            if let Some(dev) = device.borrow().clone() {
+                let is_dark = w.upgrade().map(|w| w.get_dark()).unwrap_or(false);
+                import::open_with_device(db.clone(), dev, is_dark);
+                return;
+            }
             let src = source.borrow().clone();
             if src.as_os_str().is_empty() {
                 return;
@@ -139,6 +170,99 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
             import::open_with_source(db.clone(), src, is_dark);
         }
     });
+}
+
+// ── Attached devices ───────────────────────────────────────────────
+
+thread_local! {
+    /// Watches for devices coming and going for as long as the app runs.
+    /// A generation compare per second; it only rebuilds on change.
+    static DEVICE_POLL: RefCell<Option<Timer>> = const { RefCell::new(None) };
+}
+
+/// List attached phones and cameras on the import page, keep the list
+/// current as cables go in and out, and let one be chosen as the source.
+fn wire_devices(
+    window: &AppWindow,
+    ctx: &AppCtx,
+    source: &Rc<RefCell<std::path::PathBuf>>,
+    device: &Rc<RefCell<Option<maple_device::DeviceInfo>>>,
+) {
+    window.on_import_device_selected({
+        let w = ctx.window.clone();
+        let source = source.clone();
+        let device = device.clone();
+        move |id| {
+            let Some(dev) = maple_device::devices().into_iter().find(|d| d.id == id.as_str())
+            else {
+                return;
+            };
+            let Some(win) = w.upgrade() else { return };
+            *source.borrow_mut() = std::path::PathBuf::new();
+            win.set_import_source_name(dev.name.as_str().into());
+            win.set_import_source_path(DEVICE_SUBTITLE.into());
+            win.set_import_source_count(0);
+            win.set_import_source_is_device(true);
+            *device.borrow_mut() = Some(dev);
+            refresh_devices(&w, Some(id.as_str()));
+        }
+    });
+
+    let last = Rc::new(Cell::new(u64::MAX));
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_secs(1), {
+        let w = ctx.window.clone();
+        let device = device.clone();
+        move || {
+            let generation = maple_device::generation();
+            if last.replace(generation) == generation {
+                return;
+            }
+            // The chosen device was unplugged: it can no longer be scanned,
+            // and a stale card saying it can would be the trap.
+            let chosen = device.borrow().as_ref().map(|d| d.id.clone());
+            let still_here = chosen
+                .as_deref()
+                .map(|id| maple_device::devices().iter().any(|d| d.id == id));
+            if still_here == Some(false) {
+                device.borrow_mut().take();
+                if let Some(win) = w.upgrade() {
+                    win.set_import_source_name(SharedString::default());
+                    win.set_import_source_path(SharedString::default());
+                    win.set_import_source_is_device(false);
+                }
+            }
+            let chosen = device.borrow().as_ref().map(|d| d.id.clone());
+            refresh_devices(&w, chosen.as_deref());
+        }
+    });
+    DEVICE_POLL.with(|t| *t.borrow_mut() = Some(timer));
+}
+
+/// What the source card says under a device's name.
+const DEVICE_SUBTITLE: &str = "Attached device — photos are read straight off it";
+
+fn refresh_devices(w: &slint::Weak<AppWindow>, selected: Option<&str>) {
+    let Some(w) = w.upgrade() else { return };
+    w.set_import_devices(device_locations(&maple_device::devices(), selected));
+}
+
+fn device_locations(
+    devices: &[maple_device::DeviceInfo],
+    selected: Option<&str>,
+) -> ModelRc<ImportLocation> {
+    let rows: Vec<ImportLocation> = devices
+        .iter()
+        .map(|d| ImportLocation {
+            id: d.id.as_str().into(),
+            name: d.name.as_str().into(),
+            path: "Connected — unlock it first if it is a phone".into(),
+            count: 0,
+            is_starred: false,
+            is_selected: selected == Some(d.id.as_str()),
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(rows)))
 }
 
 // ── Import location helpers ────────────────────────────────────────
@@ -294,6 +418,19 @@ mod tests {
     use super::*;
     use slint::Model;
     use std::collections::HashSet;
+
+    #[test]
+    fn device_rows_mark_only_the_chosen_one() {
+        let devices = vec![
+            maple_device::DeviceInfo { id: "a".into(), name: "iPhone".into() },
+            maple_device::DeviceInfo { id: "b".into(), name: "X-T5".into() },
+        ];
+        let rows = device_locations(&devices, Some("b"));
+        assert_eq!(rows.row_count(), 2);
+        assert!(!rows.row_data(0).unwrap().is_selected);
+        assert!(rows.row_data(1).unwrap().is_selected);
+        assert_eq!(rows.row_data(1).unwrap().name, "X-T5");
+    }
 
     fn loc(id: &str, starred: bool) -> LocData {
         LocData {

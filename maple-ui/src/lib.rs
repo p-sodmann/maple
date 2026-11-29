@@ -17,6 +17,7 @@ mod collections_page;
 mod date;
 mod debug_compare;
 mod detail;
+mod device_source;
 mod face_crop;
 mod face_overlay;
 mod face_tag;
@@ -81,6 +82,11 @@ pub(crate) struct AppCtx {
 /// Boot the UI. Blocks until the window closes.
 pub fn run() -> anyhow::Result<()> {
     let settings = maple_state::Settings::load();
+
+    // Attached phones and cameras take a moment to enumerate, so start
+    // listening now rather than when the import page first asks. Nothing
+    // runs until the event loop drains the main queue.
+    maple_device::start_watching();
 
     let db = match maple_db::Database::open(&settings.database_path) {
         Ok(db) => Arc::new(Mutex::new(db)),

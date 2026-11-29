@@ -106,9 +106,10 @@ pub fn is_heif(bytes: &[u8]) -> bool {
     let size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     let end = size.clamp(16, bytes.len());
     // Major brand at 8..12, minor version at 12..16, compatible brands after.
-    std::iter::once(&bytes[8..12])
-        .chain(bytes[16..end].chunks_exact(4))
-        .any(|brand| HEVC_BRANDS.iter().any(|b| &b[..] == brand))
+    let major: &[u8; 4] = bytes[8..12].try_into().expect("checked length");
+    std::iter::once(major)
+        .chain(bytes[16..end].as_chunks::<4>().0)
+        .any(|brand| HEVC_BRANDS.contains(&brand))
 }
 
 fn decode_heif(bytes: &[u8]) -> Result<image::DynamicImage> {

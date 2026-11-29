@@ -779,6 +779,12 @@ export component ImportWindow inherits Window {
 
     in-out property <bool> in-browser: false;
 
+    // Triage wants every pixel the screen has: a bigger preview is a
+    // better judgement of sharpness. Set from Rust, which owns the real
+    // window state (the green button can change it behind our back).
+    in property <bool> is-fullscreen: false;
+    callback toggle-fullscreen;
+
     // Picker state
     in property <string> source-path: "";
     in property <string> dest-path: "";
@@ -956,6 +962,15 @@ export component ImportWindow inherits Window {
         height: 100%;
 
         key-pressed(event) => {
+            // ⌃⌘F is the macOS convention (Slint reports ⌘ as `control`
+            // and ⌃ as `meta` there); F11 everywhere else. Checked first so
+            // no view-specific binding below can shadow it.
+            if event.text == Key.F11
+                || ((event.text == "f" || event.text == "F")
+                    && event.modifiers.control && event.modifiers.meta) {
+                root.toggle-fullscreen();
+                return accept;
+            }
             if event.text == Key.Escape {
                 // The picker is the innermost thing open, so it swallows the
                 // first Escape — closing the whole window out from under a
@@ -1093,6 +1108,11 @@ export component ImportWindow inherits Window {
                         font-weight: 600;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
+                    }
+
+                    FlatButton {
+                        text: root.is-fullscreen ? "Exit Full Screen" : "Full Screen";
+                        clicked => { root.toggle-fullscreen(); }
                     }
 
                     if root.in-browser && root.old-count > 0: Rectangle {
@@ -1812,6 +1832,72 @@ component FolderIcon inherits Path {
     commands: "M3 7Q3 5 5 5H9L11 7.2H19Q21 7.2 21 9.2V19Q21 21 19 21H5Q3 21 3 19Z";
 }
 
+component PhoneIcon inherits Path {
+    in property <color> clr: Theme.ink-2;
+    in property <length> sz: 20px;
+    width: root.sz;
+    height: root.sz;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: root.clr;
+    // A rounded handset with a cut-out screen and a home bar.
+    commands: "M8 2H16Q19 2 19 5V19Q19 22 16 22H8Q5 22 5 19V5Q5 2 8 2ZM7 5V17H17V5ZM10 19.2V20H14V19.2Z";
+}
+
+// An attached phone or camera. Like a LocationRow, minus the star: a device
+// comes and goes with its cable, so there is nothing to keep a favourite of.
+component DeviceRow inherits Rectangle {
+    in property <ImportLocation> loc;
+    callback selected;
+
+    height: 50px;
+    background: root.loc.is-selected ? Theme.accent-tint
+        : row-ta.has-hover ? Theme.field : transparent;
+    animate background { duration: 100ms; }
+
+    row-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.selected(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 15px;
+        padding-right: 15px;
+        spacing: 13px;
+        alignment: start;
+
+        Rectangle {
+            horizontal-stretch: 0;
+            width: 20px;
+            PhoneIcon {
+                clr: Theme.ink-2;
+                sz: 20px;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.loc.name;
+                color: Theme.ink;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.loc.path;
+                color: Theme.ink-3;
+                font-size: 12px;
+                font-weight: 500;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 component SectionLabel inherits Text {
     color: Theme.ink-3;
     font-size: 11px;
@@ -1906,11 +1992,14 @@ export component ImportPage inherits Rectangle {
     in property <int>              source-count: 0;
     in property <[ImportLocation]> favorites:    [];
     in property <[ImportLocation]> recents:      [];
+    in property <[ImportLocation]> devices:      [];
+    in property <bool>             source-is-device: false;
 
     callback browse;
     callback clear;
     callback location-selected(string);
     callback star-toggled(string);
+    callback device-selected(string);
 
     background: Theme.bg;
 
@@ -1951,7 +2040,13 @@ export component ImportPage inherits Rectangle {
                         border-radius: 11px;
                         background: src-ta.has-hover ? Theme.accent : Theme.accent-tint;
                         animate background { duration: 100ms; }
-                        FolderIcon {
+                        if !root.source-is-device: FolderIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            clr: src-ta.has-hover ? #FFFFFF : Theme.accent-text;
+                            sz: 22px;
+                        }
+                        if root.source-is-device: PhoneIcon {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                             clr: src-ta.has-hover ? #FFFFFF : Theme.accent-text;
@@ -1972,7 +2067,9 @@ export component ImportPage inherits Rectangle {
                         }
                         Text {
                             text: src-ta.has-hover
-                                ? "Click to choose a different folder"
+                                ? (root.source-is-device
+                                    ? "Click to choose a folder instead"
+                                    : "Click to choose a different folder")
                                 : root.source-path;
                             color: src-ta.has-hover ? Theme.accent-text : Theme.ink-3;
                             font-size: 12.5px;
@@ -2067,6 +2164,26 @@ export component ImportPage inherits Rectangle {
                 card-ta := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.browse(); }
+                }
+            }
+
+            // ── Devices ───────────────────────────────────────────
+            if root.devices.length > 0: Rectangle { height: 20px; }
+            if root.devices.length > 0: SectionLabel { text: "DEVICES"; }
+            if root.devices.length > 0: Rectangle { height: 5px; }
+            if root.devices.length > 0: Rectangle {
+                height: root.devices.length * 51px;
+                border-radius: Theme.radius-card;
+                background: Theme.surface;
+                border-width: 1px;
+                border-color: Theme.border;
+                clip: true;
+
+                VerticalLayout {
+                    for loc in root.devices: DeviceRow {
+                        loc: loc;
+                        selected => { root.device-selected(loc.id); }
+                    }
                 }
             }
 

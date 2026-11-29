@@ -111,6 +111,9 @@ enum ScanMsg {
     /// It no longer groups anything here — it is carried so the copy can
     /// store it, sparing the library's own stacker a second inference pass.
     Embedding { index: usize, embedding: Vec<f32> },
+    /// A line for the status bar while there is nothing else to show —
+    /// a phone being connected to, waiting to be unlocked, cataloguing.
+    Status(String),
     Done,
     Error(String),
 }
@@ -186,6 +189,13 @@ struct ScanThumb {
 }
 
 enum CopyMsg {
+    /// Originals coming off an attached device before the copy proper —
+    /// the scan held them only in memory.
+    Fetching {
+        done: usize,
+        total: usize,
+        device: String,
+    },
     Progress {
         done: usize,
         total: usize,
@@ -364,6 +374,11 @@ struct ImportCtx {
     /// the progress bar shown while `scanning` is true.
     scanned_count: Rc<Cell<usize>>,
     source: Rc<RefCell<PathBuf>>,
+    /// Set when the source is an attached phone or camera rather than a
+    /// folder. `source` then names its staging folder — see
+    /// [`crate::device_source`] — and the scan reads the catalog instead
+    /// of walking the directory.
+    device: Rc<RefCell<Option<maple_device::DeviceInfo>>>,
     dest: Rc<RefCell<PathBuf>>,
     /// Every session the last scan detected, **tiling the whole sequence**
     /// — solo photos included, because the `f` grid has to be able to drag
@@ -476,8 +491,40 @@ pub fn open_with_source(db: Arc<Mutex<maple_db::Database>>, source_path: std::pa
                 let s = source_path.to_string_lossy().into_owned();
                 imp.window.set_source_path(SharedString::from(s));
                 *imp.ctx.source.borrow_mut() = source_path;
+                imp.ctx.device.borrow_mut().take();
                 imp.window.invoke_start_scan();
             }
+            if let Err(e) = imp.window.show() {
+                tracing::error!("Failed to show import window: {e}");
+            }
+        }
+    });
+}
+
+/// Open the import browser window on an attached phone or camera and start
+/// scanning it straight away.
+pub fn open_with_device(
+    db: Arc<Mutex<maple_db::Database>>,
+    device: maple_device::DeviceInfo,
+    is_dark: bool,
+) {
+    if IMPORT.with(|i| i.borrow().is_none()) {
+        match build(db) {
+            Ok(imp) => IMPORT.with(|cell| *cell.borrow_mut() = Some(imp)),
+            Err(e) => {
+                tracing::error!("Failed to build import window: {e}");
+                return;
+            }
+        }
+    }
+    IMPORT.with(|cell| {
+        let guard = cell.borrow();
+        if let Some(imp) = guard.as_ref() {
+            imp.window.set_dark(is_dark);
+            imp.window.set_source_path(SharedString::from(device.name.as_str()));
+            *imp.ctx.source.borrow_mut() = crate::device_source::staging_root(&device);
+            *imp.ctx.device.borrow_mut() = Some(device);
+            imp.window.invoke_start_scan();
             if let Err(e) = imp.window.show() {
                 tracing::error!("Failed to show import window: {e}");
             }
@@ -531,6 +578,7 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<Import, slint::PlatformEr
         preview_shown_idx: Rc::new(Cell::new(None)),
         scanned_count: Rc::new(Cell::new(0)),
         source: Rc::new(RefCell::new(PathBuf::new())),
+        device: Rc::new(RefCell::new(None)),
         dest,
         sessions: Rc::new(RefCell::new(Vec::new())),
         grid_open: Rc::new(Cell::new(false)),
@@ -567,14 +615,29 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<Import, slint::PlatformEr
 
 // ── Close / pickers ───────────────────────────────────────────────
 
-/// Wire the window chrome: closing, the two folder pickers, and the
-/// file-naming template editor.
+/// Wire the window chrome: closing, full screen, the two folder pickers,
+/// and the file-naming template editor.
 fn wire_chrome(window: &ImportWindow, ctx: &ImportCtx) {
+    // ── Full screen ───────────────────────────────────────────────
+    // Reads the window's actual state rather than flipping a remembered
+    // flag: the title bar's own green button changes it without telling us.
+    window.on_toggle_fullscreen({
+        let w = ctx.window.clone();
+        move || {
+            let Some(w) = w.upgrade() else { return };
+            let fs = !w.window().is_fullscreen();
+            w.window().set_fullscreen(fs);
+            w.set_is_fullscreen(fs);
+            w.invoke_refocus_keys();
+        }
+    });
+
     // ── Close ─────────────────────────────────────────────────────
     window.on_close_requested({
         let ctx = ctx.clone();
         move || {
             commit_skips(&ctx);
+            crate::device_source::deactivate();
             if let Some(w) = ctx.window.upgrade() {
                 let _ = w.hide();
             }
@@ -588,6 +651,9 @@ fn wire_chrome(window: &ImportWindow, ctx: &ImportCtx) {
         let ctx = ctx.clone();
         move || {
             commit_skips(&ctx);
+            // Stops a device scan still pulling photos, and lets the staged
+            // originals go once nothing is using them.
+            crate::device_source::deactivate();
             slint::CloseRequestResponse::HideWindow
         }
     });
@@ -596,6 +662,7 @@ fn wire_chrome(window: &ImportWindow, ctx: &ImportCtx) {
     window.on_pick_source({
         let w = ctx.window.clone();
         let source = ctx.source.clone();
+        let device = ctx.device.clone();
         move || {
             let picked = rfd::FileDialog::new()
                 .set_title("Choose source folder")
@@ -603,6 +670,7 @@ fn wire_chrome(window: &ImportWindow, ctx: &ImportCtx) {
             if let Some(path) = picked {
                 let s = path.to_string_lossy().into_owned();
                 *source.borrow_mut() = path;
+                device.borrow_mut().take();
                 if let Some(w) = w.upgrade() {
                     w.set_source_path(SharedString::from(s));
                 }
@@ -712,8 +780,18 @@ fn wire_scan(window: &ImportWindow, ctx: &ImportCtx) {
             w.set_old_count(0);
             w.set_preview_state(0);
 
+            // Whatever device an earlier scan had open is finished with.
+            crate::device_source::deactivate();
+            let device = ctx.device.borrow().clone();
+            if device.is_some() {
+                // A phone answers slowly at first (authorisation, catalog),
+                // so say so rather than show an empty "Scanning…".
+                w.set_status_text("Connecting to the device…".into());
+            }
+
             spawn_scan_worker(
                 src,
+                device,
                 stack_settings,
                 session_settings,
                 settings.import.clone(),
@@ -760,6 +838,10 @@ fn wire_scan(window: &ImportWindow, ctx: &ImportCtx) {
                                     e.signature = Some(signature);
                                 }
                                 false
+                            }
+                            Ok(ScanMsg::Status(text)) => {
+                                w.set_status_text(text.into());
+                                true
                             }
                             Ok(ScanMsg::Done) => {
                                 finish_scan(&w, &ctx2);
@@ -824,6 +906,7 @@ fn wire_scan(window: &ImportWindow, ctx: &ImportCtx) {
 /// requirement to finish scanning.
 fn spawn_scan_worker(
     src: PathBuf,
+    device: Option<maple_device::DeviceInfo>,
     stack_settings: maple_state::StackSettings,
     session_settings: maple_state::SessionSettings,
     tuning: maple_state::ImportSettings,
@@ -831,13 +914,26 @@ fn spawn_scan_worker(
     tx: mpsc::Sender<ScanMsg>,
 ) {
     std::thread::spawn(move || {
-        let scanned_groups = match maple_import::scan_grouped(&src) {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = tx.send(ScanMsg::Error(e.to_string()));
-                return;
-            }
+        // A folder is walked; a device is opened and its catalog laid out
+        // under the staging folder `src` names. From the listing on, the
+        // two differ only in where the reader gets its bytes (`Medium`).
+        let (scanned_groups, medium) = match device {
+            None => match maple_import::scan_grouped(&src) {
+                Ok(g) => (g, Medium::Folder),
+                Err(e) => {
+                    let _ = tx.send(ScanMsg::Error(e.to_string()));
+                    return;
+                }
+            },
+            Some(device) => match open_device(&device, &tx) {
+                Ok(staging) => (staging.groups(), Medium::Device(staging)),
+                Err(e) => {
+                    let _ = tx.send(ScanMsg::Error(format!("{e:#}")));
+                    return;
+                }
+            },
         };
+        let abandoned_at = crate::device_source::generation();
         let total = scanned_groups.len();
         let listing = scanned_groups
             .iter()
@@ -943,7 +1039,23 @@ fn spawn_scan_worker(
 
             // The reader itself. Sequential, in scan order, on this thread.
             for (index, group) in scanned_groups.iter().enumerate() {
-                let job = read_one(index, group, budget, &prior, &src, &preview_cache);
+                if let Medium::Device(staging) = &medium {
+                    // Window closed or a new scan started: stop pulling
+                    // photos off a phone nobody is looking at.
+                    if crate::device_source::generation() != abandoned_at {
+                        break;
+                    }
+                    // Unplugged mid-scan. Every remaining read would fail
+                    // one at a time; say what happened instead.
+                    if !maple_device::devices().iter().any(|d| d.id == staging.device().id) {
+                        let _ = tx.send(ScanMsg::Error(format!(
+                            "{} was disconnected after {index} of {total} photos",
+                            staging.device().name
+                        )));
+                        break;
+                    }
+                }
+                let job = read_one(index, group, budget, &prior, &src, &medium, &preview_cache);
                 if jobs_tx.send(job).is_err() {
                     break;
                 }
@@ -1035,11 +1147,18 @@ fn read_one(
     budget: Duration,
     prior: &PriorDecisions,
     root: &Path,
+    medium: &Medium,
     cache: &Mutex<maple_import::PreviewCache>,
 ) -> DecodeJob {
     let path = group.display.path.clone();
     let companions: Vec<PathBuf> = group.companions.iter().map(|c| c.path.clone()).collect();
-    let key = maple_import::PreviewKey::for_file(root, &path);
+    // A device's files are not on disk to `stat`; the catalog knows the
+    // same two facts, and knows them identically next time — which is what
+    // lets a rescan of the same phone skip every photo it has seen.
+    let key = match medium {
+        Medium::Folder => maple_import::PreviewKey::for_file(root, &path),
+        Medium::Device(staging) => staging.key_for(&path),
+    };
 
     // Cloned out from under the lock rather than borrowed: the cache is
     // also being written to behind us, and a 15 KB memcpy is nothing
@@ -1062,7 +1181,10 @@ fn read_one(
         };
     }
 
-    let Read { hash, bytes, readable } = read_with_budget(&path, budget);
+    let Read { hash, bytes, readable } = match medium {
+        Medium::Folder => read_with_budget(&path, budget),
+        Medium::Device(staging) => read_from_device(staging, &path, budget),
+    };
 
     // A photo we could not hash has no history to look up, and `SeenSet`
     // refuses to store the all-zero placeholder either way.
@@ -1081,6 +1203,85 @@ fn read_one(
         source: Source::Fresh(bytes),
         readable,
         key,
+    }
+}
+
+/// Where the reader gets a photo's bytes from.
+enum Medium {
+    /// Files on disk — a card, a folder.
+    Folder,
+    /// An attached phone or camera, read over its own protocol. Holding the
+    /// `Arc` keeps the session open for as long as the scan runs.
+    Device(Arc<crate::device_source::Staging>),
+}
+
+/// Open `device`, report progress as status lines, and make its staging
+/// folder the active source.
+fn open_device(
+    device: &maple_device::DeviceInfo,
+    tx: &mpsc::Sender<ScanMsg>,
+) -> anyhow::Result<Arc<crate::device_source::Staging>> {
+    let name = device.name.clone();
+    // The generation this scan started under: bumped by a new scan or by
+    // closing the window, either of which means stop waiting — for a
+    // locked phone that could otherwise be forever.
+    let started_at = crate::device_source::generation();
+    let session = maple_device::Session::open(
+        &device.id,
+        Duration::from_secs(60),
+        &mut |status| {
+            let text = match status {
+                maple_device::OpenStatus::Authorizing => format!("Asking for access to {name}…"),
+                maple_device::OpenStatus::Connecting => format!("Connecting to {name}…"),
+                maple_device::OpenStatus::Locked => {
+                    format!("Unlock {name} and tap “Trust” if it asks…")
+                }
+                maple_device::OpenStatus::Cataloging(Some(p)) => {
+                    format!("Reading the photo list from {name}… {p}%")
+                }
+                maple_device::OpenStatus::Cataloging(None) => {
+                    format!("Reading the photo list from {name}…")
+                }
+            };
+            let _ = tx.send(ScanMsg::Status(text));
+        },
+        &|| crate::device_source::generation() != started_at,
+    )?;
+    let staging = Arc::new(crate::device_source::Staging::new(session)?);
+    crate::device_source::activate(staging.clone());
+    Ok(staging)
+}
+
+/// The device counterpart of [`read_with_budget`]: the photo is pulled into
+/// memory and never touches the disk, which is what keeps a scan of a
+/// 30 GB camera roll from needing 30 GB free.
+///
+/// A raw is the exception — its preview extractor reads from a path — so
+/// it is staged first and then read like any file.
+fn read_from_device(
+    staging: &crate::device_source::Staging,
+    path: &Path,
+    budget: Duration,
+) -> Read {
+    if maple_import::is_raw_format(path) {
+        return match staging.ensure_local(path, budget) {
+            Ok(()) => read_with_budget(path, budget),
+            Err(e) => {
+                tracing::warn!(target: "maple::import::unreadable", "{e:#}");
+                Read { hash: None, bytes: None, readable: Readable::NoPreview }
+            }
+        };
+    }
+    match staging.read(path, budget) {
+        Ok(bytes) => Read {
+            hash: Some(maple_import::hash_bytes(&bytes)),
+            bytes: Some(bytes),
+            readable: Readable::Yes,
+        },
+        Err(e) => {
+            tracing::warn!(target: "maple::import::unreadable", "{e:#}");
+            Read { hash: None, bytes: None, readable: Readable::NoPreview }
+        }
     }
 }
 
@@ -1159,7 +1360,10 @@ fn read_with_budget(path: &Path, budget: Duration) -> Read {
 pub(crate) fn read_preview_bytes(path: &Path, budget: Duration) -> Option<Vec<u8>> {
     within_budget(budget, {
         let path = path.to_path_buf();
-        move || maple_import::loadable_image_bytes(&path).ok()
+        move || {
+            crate::device_source::ensure_local(&path).ok()?;
+            maple_import::loadable_image_bytes(&path).ok()
+        }
     })
     .flatten()
 }
@@ -1495,6 +1699,10 @@ fn start_preview_drain(ctx: &ImportCtx, rx: mpsc::Receiver<PreviewMsg>) {
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(30), move || {
         let Some(w) = drain_ctx.window.upgrade() else { return };
+        // The title bar's green button (and Esc in macOS full screen)
+        // change this without any callback; keep the header's label honest.
+        // Slint skips the repaint when the value is unchanged.
+        w.set_is_fullscreen(w.window().is_fullscreen());
         // A handful per tick: each one decodes a WebP into a frame, and
         // starving the event loop is exactly what this whole change is
         // avoiding. The *encode* happens on a worker, not here.
@@ -2271,7 +2479,10 @@ fn show_preview(w: &ImportWindow, ctx: &ImportCtx, idx: usize) {
         let shown = idx as i32;
         w.set_preview_loading(true);
         std::thread::spawn(move || {
-            let result = thumbnail::render_to_rgb(&path, 1200);
+            // On a phone the original is fetched now — the scan only ever
+            // held it in memory. A no-op for a folder.
+            let result = crate::device_source::ensure_local(&path)
+                .and_then(|()| thumbnail::render_to_rgb(&path, 1200));
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(w) = w_weak.upgrade() else { return };
                 // This render describes the whole photo at fit. Two things
@@ -3626,6 +3837,11 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
             sel_indices.sort_unstable();
             let sources = copy_sources(&ctx.entries.borrow(), &sel_indices, copy_mode);
 
+            // Held by the copy thread for as long as it runs, so closing
+            // the window mid-copy cannot delete staged originals out from
+            // under it.
+            let staging = crate::device_source::active().filter(|s| s.root() == src.as_path());
+
             let run = CopyRun {
                 sel_indices,
                 source: src,
@@ -3636,6 +3852,20 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
             let (tx, rx) = mpsc::channel::<CopyMsg>();
             let dst2 = dst.clone();
             std::thread::spawn(move || {
+                if let Some(staging) = &staging {
+                    let device = staging.device().name.clone();
+                    let total = sources.len();
+                    for (done, path) in sources.iter().enumerate() {
+                        let _ = tx.send(CopyMsg::Fetching { done, total, device: device.clone() });
+                        // A failure is left for the copy to count: it finds
+                        // no file and reports it with the others.
+                        if let Err(e) =
+                            staging.ensure_local(path, crate::device_source::READ_TIMEOUT)
+                        {
+                            tracing::warn!("fetching {} for copy: {e:#}", path.display());
+                        }
+                    }
+                }
                 let result = maple_import::copy_images(
                     &sources,
                     &dst2,
@@ -3668,6 +3898,11 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
                     let Some(w) = ctx2.window.upgrade() else { return };
                     loop {
                         match rx.try_recv() {
+                            Ok(CopyMsg::Fetching { done, total, device }) => {
+                                w.set_status_text(
+                                    format!("Downloading from {device}… {done} / {total}").into(),
+                                );
+                            }
                             Ok(CopyMsg::Progress { done, total }) => {
                                 if total > 0 {
                                     w.set_status_text(
@@ -3945,6 +4180,16 @@ fn wire_rotate(window: &ImportWindow, ctx: &ImportCtx) {
                     None => return,
                 }
             };
+
+            // Rotating rewrites the file in place, and a phone's file is
+            // not ours to rewrite: only the staged copy would change, then
+            // be thrown away.
+            if crate::device_source::is_device_path(&path) {
+                w.set_status_text(
+                    "Photos on an attached device can be rotated after importing.".into(),
+                );
+                return;
+            }
 
             w.set_rotating(true);
 
@@ -5212,7 +5457,7 @@ mod tests {
                 display: maple_import::ImageFile { path: path.clone(), size: 0 },
                 companions: vec![],
             };
-            let job = read_one(index, &group, budget, &prior, dir.path(), &cache);
+            let job = read_one(index, &group, budget, &prior, dir.path(), &Medium::Folder, &cache);
             decode_one(job, None, None, None, &tx);
         }
         drop(tx);
@@ -5249,6 +5494,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         spawn_scan_worker(
             dir.to_path_buf(),
+            None,
             maple_state::StackSettings { enabled: false, ..Default::default() },
             maple_state::SessionSettings::default(),
             maple_state::ImportSettings::default(),
@@ -5412,6 +5658,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         spawn_scan_worker(
             dir.path().to_path_buf(),
+            None,
             maple_state::StackSettings { enabled: false, ..Default::default() },
             maple_state::SessionSettings::default(),
             maple_state::ImportSettings::default(),
@@ -5434,7 +5681,7 @@ mod tests {
                     assert!(t.readable.ok(), "photo {} failed to read", t.index);
                     assert!(seen.insert(t.index), "photo {} arrived twice", t.index);
                 }
-                Ok(ScanMsg::Embedding { .. }) => {}
+                Ok(ScanMsg::Embedding { .. } | ScanMsg::Status(_)) => {}
                 Ok(ScanMsg::Signature { index, .. }) => {
                     signed.insert(index);
                 }
@@ -5474,6 +5721,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         spawn_scan_worker(
             dir.clone(),
+            None,
             maple_state::StackSettings { enabled: false, ..Default::default() },
             settings.clone(),
             maple_state::ImportSettings::default(),
@@ -5552,6 +5800,7 @@ mod tests {
         let started = std::time::Instant::now();
         spawn_scan_worker(
             dir.path().to_path_buf(),
+            None,
             maple_state::StackSettings { enabled: false, ..Default::default() },
             maple_state::SessionSettings::default(),
             maple_state::ImportSettings::default(),

@@ -1,0 +1,32 @@
+[package]
+name = "maple-device"
+version.workspace = true
+edition.workspace = true
+
+# Cameras and phones that are attached but not mounted — an iPhone over USB
+# above all, which never appears as a volume. Platform code lives here so the
+# rest of the workspace sees one blocking, `Send` API and no Objective-C.
+
+[dependencies]
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# ImageCaptureCore is the framework Image Capture.app and Photos use; it is
+# the only supported way to read an iPhone's camera roll on macOS. The objc2
+# family is already in the tree through winit and rfd, at these versions.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSData", "NSDate", "NSDictionary", "NSError", "NSString",
+    "NSObject", "NSEnumerator",
+] }
+objc2-image-capture-core = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSRunLoop"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

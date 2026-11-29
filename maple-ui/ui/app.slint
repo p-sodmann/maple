@@ -402,6 +402,9 @@ export component AppWindow inherits Window {
     in property <int>              import-source-count: 0;
     in property <[ImportLocation]> import-favorites:    [];
     in property <[ImportLocation]> import-recents:      [];
+    // Attached phones and cameras (an iPhone over USB is never a folder).
+    in property <[ImportLocation]> import-devices:      [];
+    in property <bool>             import-source-is-device: false;
     in-out property <bool>         import-scanning:     false;
 
     // ── People page ───────────────────────────────────────────────
@@ -457,6 +460,7 @@ export component AppWindow inherits Window {
     callback import-clear;
     callback import-location-selected(string);
     callback import-star-toggled(string);
+    callback import-device-selected(string);
     callback import-start-scan;
 
     callback people-page-shown;
@@ -1066,10 +1070,13 @@ export component AppWindow inherits Window {
                 source-count:  root.import-source-count;
                 favorites:     root.import-favorites;
                 recents:       root.import-recents;
+                devices:       root.import-devices;
+                source-is-device: root.import-source-is-device;
                 browse         => { root.import-browse(); }
                 clear          => { root.import-clear(); }
                 location-selected(id) => { root.import-location-selected(id); }
                 star-toggled(id)      => { root.import-star-toggled(id); }
+                device-selected(id)   => { root.import-device-selected(id); }
             }
 
             if root.page == Page.people: PeoplePage {

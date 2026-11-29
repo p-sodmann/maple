@@ -152,8 +152,21 @@ pub fn scan_grouped_excluding(
 ) -> anyhow::Result<Vec<ImageGroup>> {
     let mut files = Vec::new();
     scan_dir_excluding(root, excluded_names, &mut files)?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
     tracing::info!("Scanned {} images in {}", files.len(), root.display());
+    Ok(group_files(files))
+}
+
+/// Group already-listed files the way [`scan_grouped`] groups a directory:
+/// same directory and same lowercased stem make one photo, a standard
+/// format is preferred as its display file, and groups come back sorted by
+/// display path.
+///
+/// For a listing that did not come from walking a directory — an attached
+/// phone's catalog — which must still group *exactly* as a scan of the same
+/// files on disk would, or the library scanner would later disagree about
+/// what is a companion of what.
+pub fn group_files(mut files: Vec<ImageFile>) -> Vec<ImageGroup> {
+    files.sort_by(|a, b| a.path.cmp(&b.path));
 
     // Key = (parent_dir, stem_lowercase).  BTreeMap keeps insertion order stable.
     let mut groups: BTreeMap<(PathBuf, String), Vec<ImageFile>> = BTreeMap::new();
@@ -191,7 +204,7 @@ pub fn scan_grouped_excluding(
         result.len(),
         result.iter().filter(|g| !g.companions.is_empty()).count()
     );
-    Ok(result)
+    result
 }
 
 fn scan_dir_excluding(
@@ -228,6 +241,12 @@ fn scan_dir_excluding(
     }
 
     Ok(())
+}
+
+/// Whether a scan would pick `path` up as a photo: a supported extension
+/// and not a dotfile.
+pub fn is_supported_image(path: &Path) -> bool {
+    is_image(path)
 }
 
 fn is_image(path: &Path) -> bool {

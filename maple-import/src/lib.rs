@@ -35,7 +35,10 @@ pub use session::{
     GridHistogramEngine, Link, SegmentParams, Segmentation, Session, SessionEngine, Signature,
     TimeGapEngine,
 };
-pub use scan::{scan_grouped, scan_grouped_excluding, scan_images, CopyMode, ImageFile, ImageGroup};
+pub use scan::{
+    group_files, is_supported_image, scan_grouped, scan_grouped_excluding, scan_images, CopyMode,
+    ImageFile, ImageGroup,
+};
 pub use sharpness::laplacian_variance;
 
 pub struct ImportEngine;
