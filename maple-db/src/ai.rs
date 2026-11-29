@@ -82,8 +82,7 @@ impl AiDescriber for LmStudioDescriber {
     }
 
     fn describe_image(&self, path: &Path) -> anyhow::Result<String> {
-        let bytes = loadable_image_bytes(path)?;
-        let mime = mime_type_for_path(path);
+        let (bytes, mime) = image_for_model(path)?;
         let data_url = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
 
         let body = serde_json::json!({
@@ -113,6 +112,29 @@ impl AiDescriber for LmStudioDescriber {
 
         Ok(description)
     }
+}
+
+/// Longest edge a HEIC is downscaled to before being re-encoded for the
+/// model. Vision models resize far below this anyway; it only keeps a
+/// 12 MP photo from turning into a multi-megabyte JPEG in a request body.
+const TRANSCODE_MAX_PX: u32 = 2048;
+
+/// The bytes to send for `path`, and their MIME type.
+///
+/// HEIC is the one format Maple reads that vision endpoints do not accept
+/// (OpenAI-compatible servers take JPEG, PNG, GIF and WebP), so an iPhone
+/// photo is decoded and re-encoded as JPEG. Decided from the bytes rather
+/// than the extension, like every other decode in Maple.
+fn image_for_model(path: &Path) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    let bytes = loadable_image_bytes(path)?;
+    if !maple_import::is_heif(&bytes) {
+        return Ok((bytes, mime_type_for_path(path)));
+    }
+    let (rgb, w, h) = maple_import::preview::render_bytes_to_rgb(&bytes, TRANSCODE_MAX_PX)?;
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90)
+        .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?;
+    Ok((jpeg, "image/jpeg"))
 }
 
 /// Map a file extension to a MIME type for the data-URL.
@@ -195,4 +217,35 @@ pub fn spawn_ai_tagger(
     );
 
     AiTagger { handle }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heic_is_transcoded_to_jpeg_for_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("IMG_0001.HEIC");
+        std::fs::write(
+            &path,
+            include_bytes!("../../maple-import/tests/fixtures/gradient_64x48.heic"),
+        )
+        .unwrap();
+        let (bytes, mime) = image_for_model(&path).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let decoded = maple_import::decode_image_bytes(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 48));
+    }
+
+    #[test]
+    fn jpeg_is_sent_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, b"\xFF\xD8\xFFnot really").unwrap();
+        let (bytes, mime) = image_for_model(&path).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(bytes, b"\xFF\xD8\xFFnot really");
+    }
 }

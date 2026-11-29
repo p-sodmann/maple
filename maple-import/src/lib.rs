@@ -26,7 +26,7 @@ pub use hash::{content_hash, hash_bytes};
 pub use image_source::{
     is_raw_format, loadable_image_bytes, loadable_image_bytes_named, raw_preview_supported,
 };
-pub use loader::{apply_orientation, decode_image, decode_image_bytes};
+pub use loader::{apply_orientation, decode_image, decode_image_bytes, is_heif};
 pub use path_template::{render_filename_stem, render_folder, TemplateContext};
 pub use preview_cache::{CachedPreview, PreviewCache, PreviewKey, PREVIEW_CACHE_FILE};
 pub use restructure::{execute_moves, plan_moves, MoveResult, PlannedMove, RestructureCandidate, RestructureSummary};

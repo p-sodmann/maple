@@ -736,6 +736,13 @@ single binary; the backend is fixed at compile time.
   otherwise badge every unreadable photo as imported), and `save_to` stages into a
   dot-prefixed scratch file and renames, so an ejected card mid-write leaves the previous
   record rather than a truncated one.
+- **HEIC/HEIF** (iPhone `.HEIC`, Fujifilm/Canon `.HIF`) is a *display* format, not a raw:
+  `decode_image_bytes` sniffs the `ftyp` brand (`maple_import::is_heif`) and decodes with
+  the pure-Rust `heic-rs`, so it works for relay bytes and `<hash>.orig` blobs too. The
+  container's `irot`/`imir` is the rotation; the EXIF Orientation an iPhone also writes is
+  deliberately *not* applied on top. Two consumers special-case it: the AI describer
+  transcodes to JPEG (vision endpoints reject HEIC) and rotation refuses it (patching EXIF
+  would change nothing). A Live Photo's `.MOV` and `.AAE` sidecars are not scanned.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database

@@ -1,7 +1,8 @@
 //! Image source abstraction — factory for loadable image bytes.
 //!
 //! Different file formats require different handling to produce decodable
-//! image bytes.  Standard formats (JPEG, PNG) are read as-is.  Raw formats
+//! image bytes.  Standard formats (JPEG, PNG, HEIC/HEIF) are read as-is —
+//! [`crate::decode_image_bytes`] tells them apart by their magic bytes.  Raw formats
 //! whose preview extraction is implemented (currently only Fujifilm RAF) have
 //! their embedded JPEG extracted.  Recognised-but-unimplemented raw formats
 //! (CR2, CR3) return an error from [`loadable_image_bytes`]; callers can check
@@ -92,8 +93,8 @@ pub fn raw_preview_supported(path: &Path) -> bool {
 /// For recognised-but-unsupported raw formats an error is returned; check
 /// [`raw_preview_supported`] to distinguish this case from a read error.
 ///
-/// The returned bytes are always a standard image format (JPEG/PNG) that
-/// gdk-pixbuf and the `image` crate can decode directly.
+/// The returned bytes are always a standard image format (JPEG/PNG/HEIC)
+/// that [`crate::decode_image_bytes`] can decode directly.
 pub fn loadable_image_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
     loadable_image_bytes_named(path, path)
 }

@@ -6,7 +6,14 @@ use std::path::{Path, PathBuf};
 use crate::image_source::is_raw_format;
 
 /// Supported image file extensions.
-const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "raf", "cr2", "cr3"];
+///
+/// `heic`/`heif` is what an iPhone shoots by default; `hif` is the same
+/// container as written by Fujifilm and Canon bodies in HEIF mode. All
+/// three are display formats, not raws: a `.HIF` beside a `.RAF` groups
+/// the way a `.JPG` does. A Live Photo's `.MOV` and an edit's `.AAE`
+/// sidecar are deliberately absent — neither is a photograph.
+const IMAGE_EXTENSIONS: &[&str] =
+    &["jpg", "jpeg", "png", "heic", "heif", "hif", "raf", "cr2", "cr3"];
 
 /// Directory names that are always skipped on every platform, regardless of
 /// the dotfile convention. Covers macOS zip artifacts and Windows system dirs.
@@ -252,6 +259,11 @@ mod tests {
         assert!(is_image(Path::new("photo.png")));
         assert!(is_image(Path::new("photo.raf")));
         assert!(is_image(Path::new("photo.RAF")));
+        assert!(is_image(Path::new("IMG_0001.HEIC")));
+        assert!(is_image(Path::new("IMG_0001.heif")));
+        assert!(is_image(Path::new("DSCF0001.HIF")));
+        assert!(!is_image(Path::new("IMG_0001.MOV")));
+        assert!(!is_image(Path::new("IMG_0001.AAE")));
         assert!(!is_image(Path::new("photo.gif")));
         assert!(!is_image(Path::new("readme.txt")));
         // macOS resource forks
@@ -322,6 +334,41 @@ mod tests {
 
         // Second group: DSCF0002 — solo JPG, no companions.
         assert!(groups[1].companions.is_empty());
+    }
+
+    /// What an iPhone's DCIM folder (or an Image Capture export) looks like:
+    /// a Live Photo's still beside its clip, and an edit's sidecar.
+    #[test]
+    fn scan_grouped_iphone_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("IMG_0001.HEIC"), b"heic").unwrap();
+        fs::write(dir.path().join("IMG_0001.MOV"), b"live photo clip").unwrap();
+        fs::write(dir.path().join("IMG_0002.HEIC"), b"heic").unwrap();
+        fs::write(dir.path().join("IMG_0002.AAE"), b"<plist/>").unwrap();
+        fs::write(dir.path().join("IMG_0003.JPG"), b"most compatible").unwrap();
+
+        let groups = scan_grouped(dir.path()).unwrap();
+        let names: Vec<_> = groups
+            .iter()
+            .map(|g| g.display.path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["IMG_0001.HEIC", "IMG_0002.HEIC", "IMG_0003.JPG"]);
+        assert!(groups.iter().all(|g| g.companions.is_empty()));
+    }
+
+    /// A Fujifilm body in HEIF + RAW mode: the `.HIF` is the display file
+    /// and the `.RAF` its companion, exactly as with `.JPG`.
+    #[test]
+    fn scan_grouped_pairs_hif_and_raf() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("DSCF0001.RAF"), b"raf").unwrap();
+        fs::write(dir.path().join("DSCF0001.HIF"), b"hif").unwrap();
+
+        let groups = scan_grouped(dir.path()).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].display.path.ends_with("DSCF0001.HIF"));
+        assert_eq!(groups[0].companions.len(), 1);
+        assert!(groups[0].companions[0].path.ends_with("DSCF0001.RAF"));
     }
 
     #[test]

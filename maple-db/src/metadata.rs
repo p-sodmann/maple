@@ -316,6 +316,11 @@ pub fn rotate_image_file(path: &Path, clockwise: bool) -> anyhow::Result<(u16, [
     }
 
     let data = std::fs::read(path)?;
+    // A HEIC's rotation is the container's `irot` box, which is what the
+    // decoder honours; patching its EXIF tag would change nothing on screen.
+    if maple_import::is_heif(&data) {
+        anyhow::bail!("HEIC photos cannot be rotated yet");
+    }
     let current = read_exif_orientation_from_bytes(&data);
     let new_orientation = if clockwise {
         rotate_cw(current)
