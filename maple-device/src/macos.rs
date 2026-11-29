@@ -55,8 +55,18 @@ const CATALOG_QUIET: Duration = Duration::from_secs(3);
 
 // ── State visible to every thread ─────────────────────────────────────
 
+/// One attached device's session, as every thread sees it.
+///
+/// **Per device, not per [`Session`].** The framework session is opened
+/// once and kept for as long as the device is attached; every scan shares
+/// it. Opening and closing it per scan raced: the old scan's close landed
+/// after the next scan's open had begun, and took the new session's state
+/// and file list down with it — a scan stuck on "Scanning…" forever, or
+/// reading nothing.
 #[derive(Default)]
 struct DevState {
+    /// An open has been asked for and not yet answered or closed.
+    requested: bool,
     /// `None` until the device answers the open request.
     opened: Option<Result<(), String>>,
     catalog_ready: bool,
@@ -77,9 +87,10 @@ struct DevState {
 struct State {
     generation: u64,
     devices: Vec<DeviceInfo>,
-    /// Keyed by device id; present while a [`Session::open`] or a session
-    /// is alive.
+    /// Keyed by device id, one per attached device.
     sessions: HashMap<String, DevState>,
+    /// Issues each [`Session`] its own file-list slot in [`Main::files`].
+    next_token: u64,
 }
 
 struct Shared {
@@ -120,8 +131,11 @@ struct Main {
     /// strong reference.
     delegate: Option<Retained<Delegate>>,
     cameras: HashMap<String, Retained<ICCameraDevice>>,
-    /// Index-aligned with the `RemoteFile`s handed to that device's session.
-    files: HashMap<String, Vec<Retained<ICCameraFile>>>,
+    /// Keyed by [`Session`] token, index-aligned with the `RemoteFile`s that
+    /// session handed out. Per session rather than per device, so a copy
+    /// still running against an older scan's indices cannot read the wrong
+    /// file after a newer scan re-listed the phone.
+    files: HashMap<u64, Vec<Retained<ICCameraFile>>>,
 }
 
 thread_local! {
@@ -166,9 +180,14 @@ define_class!(
 
     unsafe impl ICDeviceDelegate for Delegate {
         #[unsafe(method(device:didCloseSessionWithError:))]
-        fn did_close_session(&self, device: &ICDevice, _error: Option<&NSError>) {
+        fn did_close_session(&self, device: &ICDevice, error: Option<&NSError>) {
             let id = device_id(device);
-            with_main(|m| m.files.remove(&id));
+            tracing::debug!("session closed by the device: {:?}", error.map(|e| e.localizedDescription().to_string()));
+            update_session(&id, |d| {
+                d.requested = false;
+                d.opened = None;
+                d.catalog_ready = false;
+            });
         }
 
         #[unsafe(method(didRemoveDevice:))]
@@ -198,7 +217,10 @@ define_class!(
                         tracing::debug!("open refused while locked: {e}");
                         d.refused_while_locked = true;
                     }
-                    other => d.opened = Some(other),
+                    other => {
+                        tracing::debug!("session opened: {other:?}, restricted={restricted}");
+                        d.opened = Some(other);
+                    }
                 }
             });
         }
@@ -294,6 +316,8 @@ fn device_added(device: &ICDevice) {
     tracing::info!("device attached: {name} ({id})");
     with_main(|m| m.cameras.insert(id.clone(), camera));
     update(|s| {
+        // A fresh attach is a fresh device as far as sessions go.
+        s.sessions.insert(id.clone(), DevState::default());
         s.devices.retain(|d| d.id != id);
         s.devices.push(DeviceInfo { id, name });
         s.generation += 1;
@@ -302,10 +326,7 @@ fn device_added(device: &ICDevice) {
 
 fn device_removed(device: &ICDevice) {
     let id = device_id(device);
-    let known = with_main(|m| {
-        m.files.remove(&id);
-        m.cameras.remove(&id).is_some()
-    });
+    let known = with_main(|m| m.cameras.remove(&id).is_some());
     if known {
         tracing::info!("device detached: {id}");
     }
@@ -364,6 +385,7 @@ pub fn generation() -> u64 {
 pub struct Session {
     device: DeviceInfo,
     files: Vec<RemoteFile>,
+    token: u64,
 }
 
 impl Session {
@@ -377,20 +399,36 @@ impl Session {
             .into_iter()
             .find(|d| d.id == id)
             .ok_or_else(|| anyhow::anyhow!("that device is no longer attached"))?;
-        update(|s| {
-            s.sessions.insert(id.to_owned(), DevState::default());
-        });
+        // Ask for the device session unless it is already open, already
+        // being opened, or a previous attempt failed (then ask again).
+        let (ask, token) = {
+            let mut s = lock();
+            s.next_token += 1;
+            let token = s.next_token;
+            let d = s.sessions.entry(id.to_owned()).or_default();
+            if matches!(d.opened, Some(Err(_))) {
+                d.opened = None;
+                d.requested = false;
+            }
+            let ask = !d.requested && d.opened.is_none();
+            if ask {
+                d.requested = true;
+                d.last_activity = Some(Instant::now());
+            }
+            (ask, token)
+        };
+        shared().changed.notify_all();
+        if ask {
+            on_status(OpenStatus::Authorizing);
+            request_open(id.to_owned());
+        } else {
+            tracing::debug!("{}: reusing the open device session", device.name);
+        }
 
-        on_status(OpenStatus::Authorizing);
-        request_open(id.to_owned());
-
-        // From here on, every early return must close what was opened.
-        let closer = Closer(Some(id.to_owned()));
         wait_for_catalog(&device, timeout, on_status, cancelled)?;
-        let files = list_files(id, timeout)?;
-        std::mem::forget(closer);
+        let files = list_files(id, token, timeout)?;
         tracing::info!("{}: {} files in catalog", device.name, files.len());
-        Ok(Self { device, files })
+        Ok(Self { device, files, token })
     }
 
     pub fn device(&self) -> &DeviceInfo {
@@ -410,7 +448,7 @@ impl Session {
         while (out.len() as u64) < file.size {
             let offset = out.len() as u64;
             let len = READ_CHUNK.min(file.size - offset);
-            let chunk = read_chunk(&self.device.id, index, offset, len, timeout).map_err(|e| {
+            let chunk = read_chunk(self.token, index, offset, len, timeout).map_err(|e| {
                 anyhow::anyhow!("reading {} from {}: {e}", file.rel_path, self.device.name)
             })?;
             if chunk.is_empty() {
@@ -430,31 +468,13 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        close(self.device.id.clone());
+        // Only this snapshot's file list goes. The device session stays
+        // open for the next scan; it ends when the device is detached.
+        let token = self.token;
+        on_main(move || {
+            with_main(|m| m.files.remove(&token));
+        });
     }
-}
-
-/// Closes a half-open session if [`Session::open`] returns early.
-struct Closer(Option<String>);
-
-impl Drop for Closer {
-    fn drop(&mut self) {
-        if let Some(id) = self.0.take() {
-            close(id);
-        }
-    }
-}
-
-fn close(id: String) {
-    update(|s| {
-        s.sessions.remove(&id);
-    });
-    on_main(move || {
-        with_main(|m| m.files.remove(&id));
-        if let Some(camera) = with_main(|m| m.cameras.get(&id).cloned()) {
-            unsafe { camera.requestCloseSession() };
-        }
-    });
 }
 
 /// Authorise, then open. Runs on the main queue; the outcome lands in
@@ -502,10 +522,13 @@ fn open_session(id: &str) {
     }
     prefer_originals(&camera);
     if unsafe { camera.hasOpenSession() } {
-        // Already open — an earlier session, or one a locked phone accepted
-        // and then refused to list. Opened, yes; listed, not necessarily:
-        // completion still has to be seen (or inferred by `poll_progress`).
-        update_session(id, |d| d.opened = Some(Ok(())));
+        // Already open — one a locked phone accepted and then refused to
+        // list, say. Opened, yes; listed, not necessarily: completion still
+        // has to be seen, or inferred by `poll_progress` once it is quiet.
+        update_session(id, |d| {
+            d.opened = Some(Ok(()));
+            d.last_activity = Some(Instant::now());
+        });
         return;
     }
     unsafe { camera.requestOpenSession() };
@@ -530,7 +553,7 @@ fn wait_for_catalog(
         let status = {
             let mut s = lock();
             let Some(d) = s.sessions.get_mut(id) else {
-                anyhow::bail!("the session on {} was closed", device.name);
+                anyhow::bail!("{} was disconnected", device.name);
             };
             if d.removed {
                 anyhow::bail!("{} was disconnected", device.name);
@@ -616,7 +639,7 @@ fn poll_progress(id: String) {
     });
 }
 
-fn list_files(id: &str, timeout: Duration) -> anyhow::Result<Vec<RemoteFile>> {
+fn list_files(id: &str, token: u64, timeout: Duration) -> anyhow::Result<Vec<RemoteFile>> {
     let (tx, rx) = mpsc::sync_channel(1);
     let id = id.to_owned();
     on_main(move || {
@@ -642,7 +665,7 @@ fn list_files(id: &str, timeout: Duration) -> anyhow::Result<Vec<RemoteFile>> {
                 }
             }
         }
-        with_main(|m| m.files.insert(id, objects));
+        with_main(|m| m.files.insert(token, objects));
         let _ = tx.send(Ok(files));
     });
     rx.recv_timeout(timeout)
@@ -664,17 +687,24 @@ fn describe(file: &ICCameraFile) -> Option<RemoteFile> {
     }
     parts.reverse();
     let size = u64::try_from(unsafe { file.fileSize() }).ok()?;
-    let modified = unsafe { file.fileModificationDate().or_else(|| file.modificationDate()) }
-        .map(|d| d.timeIntervalSince1970())
-        .filter(|s| s.is_finite())
-        .map(|secs| {
-            if secs >= 0.0 {
-                UNIX_EPOCH + Duration::from_secs_f64(secs)
-            } else {
-                UNIX_EPOCH - Duration::from_secs_f64(-secs)
-            }
-        });
-    Some(RemoteFile { rel_path: parts.join("/"), size, modified })
+    let modified =
+        to_system_time(unsafe { file.fileModificationDate().or_else(|| file.modificationDate()) });
+    let taken = to_system_time(unsafe {
+        file.exifCreationDate()
+            .or_else(|| file.fileCreationDate())
+            .or_else(|| file.creationDate())
+    });
+    Some(RemoteFile { rel_path: parts.join("/"), size, modified, taken })
+}
+
+fn to_system_time(date: Option<Retained<objc2_foundation::NSDate>>) -> Option<std::time::SystemTime> {
+    date.map(|d| d.timeIntervalSince1970()).filter(|s| s.is_finite()).map(|secs| {
+        if secs >= 0.0 {
+            UNIX_EPOCH + Duration::from_secs_f64(secs)
+        } else {
+            UNIX_EPOCH - Duration::from_secs_f64(-secs)
+        }
+    })
 }
 
 /// One path component as the device named it, made safe to join under a
@@ -687,16 +717,16 @@ fn clean_component(name: &str) -> Option<String> {
 }
 
 fn read_chunk(
-    id: &str,
+    token: u64,
     index: usize,
     offset: u64,
     len: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-    let id = id.to_owned();
     on_main(move || {
-        let Some(file) = with_main(|m| m.files.get(&id).and_then(|f| f.get(index).cloned())) else {
+        let Some(file) = with_main(|m| m.files.get(&token).and_then(|f| f.get(index).cloned()))
+        else {
             let _ = tx.send(Err("the session is closed".to_owned()));
             return;
         };

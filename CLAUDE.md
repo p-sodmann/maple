@@ -762,6 +762,11 @@ single binary; the backend is fixed at compile time.
   - **A locked iPhone is a wait, not an error.** It refuses `requestOpenSession` with
     "Please unlock" while `isAccessRestrictedAppleDevice` is true. The open is retried
     once the restriction lifts, and the timeout clock stops while a person is needed.
+  - **The framework session is per device, not per scan.** It opens once and stays
+    open while the device is attached, and every `Session` shares it. Each `Session`
+    keeps only its own file-list snapshot, keyed by token. Opening and closing per scan
+    raced: the old scan's asynchronous close landed after the next scan's open and took
+    the new state with it, so the first scan hung on "Scanning…" until it was retried.
   - **`ICMediaPresentation::OriginalAssets`, always.** The default hands out JPEGs
     transcoded from the HEIC originals. The hash has to name the bytes the phone holds,
     or a re-import, or another machine, would see different files.
@@ -777,6 +782,10 @@ single binary; the backend is fixed at compile time.
   (`PreviewKey::new` with the device's size and mtime), not from a `stat`, which is
   what lets a rescan of the same phone download only photos it has never seen.
   Rotation is refused for device photos, because it would rewrite only the staged copy.
+  A device's photos are listed in **capture order** (`Staging::groups`, using the
+  catalog's EXIF date), not path order. Path order is shooting order on a camera card,
+  but iPhone numbers are not: iCloud syncs, screenshots and the wrap at 9999 put
+  `IMG_0942` beside `IMG_7631`. Session detection only compares neighbours.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database

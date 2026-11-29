@@ -133,7 +133,16 @@ impl Staging {
     }
 
     /// The device's photos grouped exactly as a scan of the same files on
-    /// disk would group them, at their staging paths.
+    /// disk would group them, at their staging paths — and then put in
+    /// **shooting order**.
+    ///
+    /// Path order is capture order on a camera card, which is what the
+    /// folder scan relies on. It is not on an iPhone: photos synced from
+    /// iCloud or another device, screenshots and saved images all take
+    /// numbers out of sequence, the counter wraps at 9999, and a month
+    /// folder ends up holding `IMG_0942` beside `IMG_7631`. Shooting order
+    /// is what the user expects (it is how the phone shows them) and what
+    /// session detection needs, since it only compares neighbours.
     pub fn groups(&self) -> Vec<maple_import::ImageGroup> {
         let files = self
             .session
@@ -142,7 +151,12 @@ impl Staging {
             .map(|f| maple_import::ImageFile { path: self.root.join(&f.rel_path), size: f.size })
             .filter(|f| maple_import::is_supported_image(&f.path))
             .collect();
-        maple_import::group_files(files)
+        let mut groups = maple_import::group_files(files);
+        let taken = |g: &maple_import::ImageGroup| {
+            self.by_path.get(&g.display.path).and_then(|&i| self.session.files()[i].taken)
+        };
+        sort_by_taken(&mut groups, taken);
+        groups
     }
 
     /// The preview-cache key for `path`, from the catalog — no file needed.
@@ -216,6 +230,16 @@ impl Drop for Staging {
     }
 }
 
+/// Order groups by capture time, oldest first. Groups the device gave no
+/// date go last, and equal times (a burst, to the second) keep path order,
+/// which within one burst *is* shooting order.
+fn sort_by_taken(
+    groups: &mut [maple_import::ImageGroup],
+    taken: impl Fn(&maple_import::ImageGroup) -> Option<std::time::SystemTime>,
+) {
+    groups.sort_by_cached_key(|g| (taken(g).is_none(), taken(g), g.display.path.clone()));
+}
+
 /// Remove directories left empty under `root` (not `root` itself, which
 /// holds the records).
 fn remove_empty_dirs(root: &Path) {
@@ -232,6 +256,33 @@ fn remove_empty_dirs(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_sort_by_capture_time_not_filename() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let group = |name: &str| maple_import::ImageGroup {
+            display: maple_import::ImageFile { path: PathBuf::from(name), size: 1 },
+            companions: Vec::new(),
+        };
+        // Filename order: 0001, 0942, 7631, 9999. Shooting order differs:
+        // 7631 was taken first, 0942 and 9999 share a second (a burst).
+        let mut groups = vec![
+            group("DCIM/202509_a/IMG_0001.HEIC"),
+            group("DCIM/202509_a/IMG_0942.HEIC"),
+            group("DCIM/202509_a/IMG_7631.HEIC"),
+            group("DCIM/202509_a/IMG_9999.HEIC"),
+        ];
+        let at = |s| Some(UNIX_EPOCH + Duration::from_secs(s));
+        sort_by_taken(&mut groups, |g| match g.display.path.to_str().unwrap() {
+            p if p.ends_with("7631.HEIC") => at(100),
+            p if p.ends_with("0942.HEIC") => at(200),
+            p if p.ends_with("9999.HEIC") => at(200),
+            _ => None, // undated
+        });
+        let names: Vec<_> =
+            groups.iter().map(|g| g.display.path.file_name().unwrap().to_owned()).collect();
+        assert_eq!(names, ["IMG_7631.HEIC", "IMG_0942.HEIC", "IMG_9999.HEIC", "IMG_0001.HEIC"]);
+    }
 
     #[test]
     fn empty_dirs_go_and_records_stay() {

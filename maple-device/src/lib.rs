@@ -46,6 +46,10 @@ pub struct RemoteFile {
     /// The device's own modification time — stable across sessions, unlike
     /// the mtime of any copy made of the file.
     pub modified: Option<SystemTime>,
+    /// When the photo was taken, as the device's catalog reports it (EXIF
+    /// first). What a phone's photos have to be ordered by: its filenames
+    /// are not in shooting order (see `maple-ui`'s `device_source`).
+    pub taken: Option<SystemTime>,
 }
 
 /// Where opening a session has got to, for a status line.
