@@ -9,7 +9,11 @@
 //!
 //! The scan uses [`scan_grouped_excluding`] so that application-internal
 //! subdirectories (`aligned_faces`, `.thumbcache`, any hidden dir) are never
-//! accidentally ingested as user photos.
+//! accidentally ingested as user photos. Folders that are not internal by
+//! *name* but must still never be adopted — an attached phone's staging
+//! folder, which holds downloads rather than photographs — are excluded by
+//! absolute path through [`LibraryScanner::exclude_root`]. `maple-ui` knows
+//! where those live; this crate must not depend on it to find out.
 //!
 //! # Telling somebody
 //!
@@ -67,6 +71,8 @@ pub struct LibraryScanner {
     library_dir: PathBuf,
     cache: Option<Arc<ThumbnailCache>>,
     on_change: Option<LibraryChanged>,
+    /// Absolute folders never adopted, wherever they fall under `library_dir`.
+    excluded_roots: Vec<PathBuf>,
 }
 
 impl LibraryScanner {
@@ -75,7 +81,23 @@ impl LibraryScanner {
         library_dir: PathBuf,
         cache: Option<Arc<ThumbnailCache>>,
     ) -> Self {
-        Self { db, library_dir, cache, on_change: None }
+        Self { db, library_dir, cache, on_change: None, excluded_roots: Vec::new() }
+    }
+
+    /// Never adopt anything under `root`, should it lie inside `library_dir`.
+    ///
+    /// For an attached device's staging folder: the originals in it are
+    /// downloads the import deletes again, and a scanner that inserted them
+    /// minted a row per download, stamped it, replicated it, and left every
+    /// peer listing it as `present` long after the file was gone here.
+    /// Harmless when `root` is not under the library at all.
+    pub fn exclude_root(mut self, root: PathBuf) -> Self {
+        self.excluded_roots.push(root);
+        self
+    }
+
+    fn is_excluded(&self, path: &std::path::Path) -> bool {
+        self.excluded_roots.iter().any(|root| path.starts_with(root))
     }
 
     /// Run `hook` after any scan that inserted a row or changed one's status.
@@ -149,8 +171,11 @@ impl LibraryScanner {
                 return;
             }
         };
-        let found_map: HashMap<PathBuf, (u64, Option<PathBuf>)> =
-            groups.into_iter().map(group_map_entry).collect();
+        let found_map: HashMap<PathBuf, (u64, Option<PathBuf>)> = groups
+            .into_iter()
+            .filter(|g| !self.is_excluded(&g.display.path))
+            .map(group_map_entry)
+            .collect();
 
         // ── 3. Reconcile DB records against disk ─────────────────
         let mut restatused = 0usize;
@@ -396,6 +421,51 @@ mod tests {
             1,
             "the companion is already spoken for; it is not a new photograph"
         );
+    }
+
+    /// A device staging folder that ends up inside the library — the macOS
+    /// default, where `library_dir` *is* `config_dir()` — is not a source of
+    /// photographs. Its originals are downloads the import deletes again;
+    /// adopting them replicated a phantom per download to the peer.
+    #[test]
+    fn nothing_under_an_excluded_root_is_adopted() {
+        let (dir, db, _) = library_with_a_remote_row();
+        let library = dir.path().join("library");
+        // Visible on purpose: the hidden-dir rule would skip `.devices` on its
+        // own, and this is about the absolute-path exclusion.
+        let staging = library.join("devices/phone-1");
+        std::fs::create_dir_all(staging.join("DCIM/100APPLE")).expect("staging");
+        std::fs::write(staging.join("DCIM/100APPLE/IMG_0001.JPG"), b"\xff\xd8\xffstaged")
+            .expect("write");
+        let before = db.lock().unwrap().count().unwrap();
+
+        let (scanner, calls) = counting(db.clone(), library.clone());
+        let scanner = scanner.exclude_root(library.join("devices"));
+        scanner.run_scan();
+        scanner.run_scan();
+
+        assert_eq!(db.lock().unwrap().count().unwrap(), before, "the staged copy is not a photo");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "and nothing changed");
+
+        // The same tree without the exclusion *is* adopted — so the test is
+        // measuring the exclusion and not some other reason to skip the file.
+        LibraryScanner::new(db.clone(), library, None).run_scan();
+        assert_eq!(db.lock().unwrap().count().unwrap(), before + 1);
+    }
+
+    /// The real staging folder is dot-prefixed, which the scanner skips with
+    /// no help at all.
+    #[test]
+    fn a_hidden_staging_folder_is_skipped_without_being_told() {
+        let (dir, db, _) = library_with_a_remote_row();
+        let library = dir.path().join("library");
+        let staging = library.join(".devices/phone-1/DCIM/100APPLE");
+        std::fs::create_dir_all(&staging).expect("staging");
+        std::fs::write(staging.join("IMG_0001.JPG"), b"\xff\xd8\xffstaged").expect("write");
+        let before = db.lock().unwrap().count().unwrap();
+
+        LibraryScanner::new(db.clone(), library, None).run_scan();
+        assert_eq!(db.lock().unwrap().count().unwrap(), before);
     }
 
     /// A scanner whose change hook counts its calls.

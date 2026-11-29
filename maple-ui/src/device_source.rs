@@ -7,7 +7,8 @@
 //! a way to ask for bytes ([`maple_device::Session`]).
 //!
 //! So the device is given a **staging folder** that stands in for it
-//! (`config_dir()/devices/<device-id>/`), with each catalog entry at the
+//! (`config_dir()/.devices/<device-id>/`, see
+//! [`maple_state::device_staging_dir`]), with each catalog entry at the
 //! path it has on the phone (`DCIM/100APPLE/IMG_0001.HEIC`). Everything
 //! downstream keeps working on paths, and three rules keep that folder
 //! from becoming a second copy of the camera roll:
@@ -25,6 +26,12 @@
 //!   preview cache is keyed by the *catalog's* size and modification time
 //!   ([`Staging::key_for`]) rather than by a `stat` of a staged copy, the
 //!   next scan of the same phone downloads only photos it has never seen.
+//!
+//! The folder is **hidden**, and that is load-bearing: `config_dir()` is
+//! also the default library directory, and the library scanner adopts any
+//! photo it finds under it. When staging was `config_dir()/devices/`, every
+//! original downloaded for a copy or a zoom became an `images` row,
+//! replicated to the peer, and outlived its file there as a phantom.
 //!
 //! The active staging is process-wide, like `remote::RemoteBlobs`, because
 //! the threads that need it (copy, zoom renderer, preview recovery) are
@@ -48,9 +55,10 @@ static ACTIVE: Mutex<Option<Arc<Staging>>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Where `device`'s staging folder lives. Stable per device, so its records
-/// carry from one import to the next.
+/// carry from one import to the next. Under a hidden parent so no library
+/// scan can walk into it — see the module docs.
 pub fn staging_root(device: &maple_device::DeviceInfo) -> PathBuf {
-    maple_state::config_dir().join("devices").join(&device.id)
+    maple_state::device_staging_dir().join(&device.id)
 }
 
 pub fn generation() -> u64 {

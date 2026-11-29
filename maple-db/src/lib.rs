@@ -42,7 +42,7 @@ pub use faces::{best_person_match, best_person_matches, cosine_similarity, FaceD
 pub use metadata::{extract_all_exif_tags, extract_metadata, spawn_metadata_filler, ImageMetadata};
 use query::Filters;
 pub use query::{SearchOrder, SearchQuery};
-pub use repair::{RepairReport, SplitCompanion};
+pub use repair::{RepairReport, SplitCompanion, StagedRow};
 pub use scanner::{set_scanner_paused, LibraryChanged, LibraryScanner};
 pub use schema::SYNCED_TABLES;
 pub use sync::{ApplyReport, MissingOriginal, SyncBatch, SyncRow, Tombstone};

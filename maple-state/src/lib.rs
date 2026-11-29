@@ -4,9 +4,14 @@
 //! Phase 0: Config struct only.
 
 mod seen;
+mod staging;
 pub mod sync;
 
 pub use seen::{Record, SeenSet};
+pub use staging::{
+    device_staging_dir, legacy_device_staging_dir, migrate_device_staging,
+    migrate_device_staging_in, StagingMigration,
+};
 pub use sync::{PeerMode, SyncRole, SyncSettings};
 
 use serde::{Deserialize, Serialize};

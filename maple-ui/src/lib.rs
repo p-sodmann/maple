@@ -120,7 +120,26 @@ pub fn run() -> anyhow::Result<()> {
         let _ = slint::invoke_from_event_loop(grid::request_reload);
     });
 
+    // Device staging moved under a hidden folder; carry the old one across
+    // before anything scans, so each phone keeps its `.maple_seen.bin` (and
+    // the staged originals stop sitting inside the default library).
+    match maple_state::migrate_device_staging() {
+        Ok(m) if m.moved > 0 || m.left > 0 => tracing::info!(
+            "device staging: moved {} device folder(s), left {}",
+            m.moved,
+            m.left
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("device staging: migration failed: {e}"),
+    }
+
+    // Staged originals are downloads, not photographs. The staging folder is
+    // hidden, which the scanner already skips; excluding it by path as well
+    // covers a library_dir set to something the hidden rule does not reach,
+    // and the legacy folder covers a migration that failed.
     maple_db::LibraryScanner::new(db.clone(), settings.library_dir.clone(), Some(cache.clone()))
+        .exclude_root(maple_state::device_staging_dir())
+        .exclude_root(maple_state::legacy_device_staging_dir())
         .on_change(refresh.clone())
         .spawn();
 

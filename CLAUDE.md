@@ -62,6 +62,20 @@ deletes the duplicate `images` rows the 60-second scanner minted from the orphan
 stopped — the scanner is what mints those rows, and one landing mid-repair puts a fresh
 ghost behind the one just removed. See `maple_db::repair`.
 
+```sh
+cargo run --release -p maple-db --bin repair-staging -- <library.db>          # report
+cargo run --release -p maple-db --bin repair-staging -- <library.db> --apply  # fix
+```
+
+Deletes the `images` rows the scanner minted from an attached phone's **staged
+originals** (device staging used to live at `config_dir()/devices/`, inside the
+default library dir — the macOS case), tombstoning them first so each peer drops the
+phantom "held on <device>" rows it replicated. Matches on path only, so a real import
+of the same photo under `YYYY/MM` is untouched; no file is touched. Run it on the
+device that did the staging, app stopped, then let a sync pass carry the tombstones.
+Roots default to this machine's `config_dir()/devices` and `/.devices`; `--root <dir>`
+(repeatable) overrides them.
+
 ### macOS app bundle
 
 ```sh
@@ -277,6 +291,13 @@ single binary; the backend is fixed at compile time.
   asking for. Without that case it could only be learned at INSERT, so a servant that
   acquired a companion after the photo first replicated left the master NULL forever and
   `blob_upload` refused every `?raw=1` with BadRequest.
+- **Known gap: `missing` does not replicate.** `status` is machine-local, the scanner's
+  `mark_missing` writes no tombstone, `collect_images` sends rows whatever their status,
+  and `apply` inserts every new row as `present` + `remote`. So a photo whose file
+  vanishes on its origin stays `present` on every peer, drawn as "held on <device>",
+  with no way to be filled. Not designed away yet; it is how the staged-original
+  phantoms (`repair-staging`) outlived their files, and any other file deleted out from
+  under the library on one device does the same.
 - **The two ends of one link do not mean the same thing by a mode.** `PeerMode` is the
   *servant's* choice and governs both directions (`worker::peer_mode`), and **Relay is
   the pairing default on both sides** (`persist_pairing`, in `settings_window.rs` and
@@ -760,7 +781,7 @@ single binary; the backend is fixed at compile time.
 - **Attached phones and cameras** (`maple-device`, `maple-ui/src/device_source.rs`): an
   iPhone over USB is never a volume — it speaks PTP, and on macOS the only way in is
   ImageCaptureCore (`objc2-image-capture-core`). Cameras in PTP mode arrive the same way.
-  Other platforms get a stub that lists nothing. Four rules that are easy to break:
+  Other platforms get a stub that lists nothing. Five rules that are easy to break:
   - **Every Objective-C call runs on the main dispatch queue, and every object lives in
     a main-thread `thread_local`.** Worker threads post closures and wait on plain Rust
     state behind a condvar, which is what makes `Session` `Send + Sync` with no
@@ -784,8 +805,18 @@ single binary; the backend is fixed at compile time.
   - **`ICMediaPresentation::OriginalAssets`, always.** The default hands out JPEGs
     transcoded from the HEIC originals. The hash has to name the bytes the phone holds,
     or a re-import, or another machine, would see different files.
+  - **The staging folder is hidden** (`config_dir()/.devices/<id>/`,
+    `maple_state::device_staging_dir`). `config_dir()` is also the default
+    `library_dir`, and when staging was the visible `devices/` the 60-second scanner
+    adopted every staged original as a photo, replicated it, and left the master
+    listing ~2,000 phantoms once the files were deleted. The scanner is also handed the
+    staging roots by absolute path (`LibraryScanner::exclude_root`, wired in
+    `maple-ui/src/lib.rs`) for a `library_dir` the hidden rule does not cover, and
+    `maple_state::migrate_device_staging` moves an old `devices/` across at startup so
+    each phone keeps its `.maple_seen.bin`. Already-damaged libraries:
+    `--bin repair-staging`.
   The import window is built around a folder, so a device gets a **staging folder**
-  (`config_dir()/devices/<id>/`) that stands in for it. The phone's records
+  (`config_dir()/.devices/<id>/`) that stands in for it. The phone's records
   (`.maple_seen.bin`, `.maple_previews.bin`) live there, and each catalog entry sits at
   its on-phone path. **The scan never stages.** It reads each photo into memory
   (`read_from_device`), so a 30 GB camera roll does not need 30 GB free. Copying, zooming,

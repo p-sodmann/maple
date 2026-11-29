@@ -26,6 +26,24 @@
 //! Repairing therefore has two halves, and the order between them is
 //! load-bearing: the ghost row is found *by* the companion's current path, so
 //! it has to be identified before the file moves out from under it.
+//!
+//! # Staged device originals
+//!
+//! An attached phone's staging folder used to be `config_dir()/devices/<id>/`
+//! — inside the library whenever `library_dir` was left at its default,
+//! `config_dir()`, which is the macOS case. Every original downloaded there
+//! for a copy, a zoom or the fit render was adopted by the 60-second scanner
+//! as a photograph: inserted, stamped, replicated. Then the staging was
+//! dropped, the file deleted, and the row went `missing` *here* — but
+//! `status` is machine-local and never replicates, and nothing tombstoned
+//! it, so every peer kept listing it as `present` ("held on <mac>"), forever.
+//!
+//! The repair ([`Database::repair_staged_rows`],
+//! `--bin repair-staging`) deletes local rows whose path lies under a
+//! staging root, tombstoning them first so the delete reaches the peers that
+//! hold the phantoms. It matches on **path only**: a staged photo that was
+//! also really imported has a second row, with the same hash, under the
+//! library's own folders — and that one is the import and is left alone.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,7 +88,62 @@ pub struct RepairReport {
     pub blocked: usize,
 }
 
+/// A local row whose display file lies under a device staging folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRow {
+    pub image_id: i64,
+    pub path: PathBuf,
+}
+
 impl Database {
+    /// Every `locality = 'local'` row whose `path` lies under one of `roots`.
+    ///
+    /// Remote rows are skipped: their paths name another machine's disk, and
+    /// on a master the phantoms are exactly such rows — they go when the
+    /// servant's tombstones arrive, not by matching a path that only means
+    /// something on the servant.
+    pub fn staged_rows(&self, roots: &[PathBuf]) -> anyhow::Result<Vec<StagedRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, path FROM images WHERE locality = 'local' ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, path_from_db(r.get::<_, String>(1)?)))
+        })?;
+        let mut staged = Vec::new();
+        for row in rows {
+            let (image_id, path) = row?;
+            if roots.iter().any(|root| path.starts_with(root)) {
+                staged.push(StagedRow { image_id, path });
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Delete every row [`staged_rows`](Self::staged_rows) finds, tombstoning
+    /// them first so the delete replicates and peers drop their copies.
+    /// Touches no file. Returns how many rows went.
+    ///
+    /// `ON DELETE CASCADE` takes any faces or collection links with them;
+    /// nothing should be attached to a staged copy (an import's tags go on the
+    /// row of the copy it made under the library's own folders).
+    pub fn repair_staged_rows(&self, roots: &[PathBuf]) -> anyhow::Result<usize> {
+        let ids: Vec<i64> = self.staged_rows(roots)?.into_iter().map(|r| r.image_id).collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.tombstone("images", &ids)?;
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut delete = tx.prepare("DELETE FROM images WHERE id = ?1")?;
+            for id in &ids {
+                delete.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        tracing::info!("repair: deleted {} staged-original row(s)", ids.len());
+        Ok(ids.len())
+    }
+
     /// Find every local photo whose companion raw is not beside it.
     ///
     /// "Beside it" is exactly what `maple_import::scan_grouped` means by it:
@@ -387,6 +460,102 @@ mod tests {
         assert!(raw_path_of(&db, photo)
             .unwrap()
             .ends_with("2026/08/DSCF0001.RAF"));
+    }
+
+    /// A library at the macOS default (`library_dir == config_dir()`) holding
+    /// a real import, a staged copy of the same photo, and a staged photo that
+    /// was never imported.
+    fn staged() -> (tempfile::TempDir, Database, PathBuf, i64, [i64; 2]) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("maple");
+        let root = lib.join("devices");
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+
+        let real = lib.join("2026/08/IMG_0001.HEIC");
+        db.insert_image(&real, &[0x11u8; 32], 7).unwrap();
+        let staged_twin = root.join("phone-1/DCIM/100APPLE/IMG_0001.HEIC");
+        db.insert_image(&staged_twin, &[0x11u8; 32], 7).unwrap();
+        let staged_only = root.join("phone-1/DCIM/100APPLE/IMG_0002.HEIC");
+        db.insert_image(&staged_only, &[0x22u8; 32], 8).unwrap();
+        // The scanner then marked both staged rows missing when the staging
+        // went — which is precisely what never reached the peer.
+        db.mark_missing(&staged_twin).unwrap();
+        db.mark_missing(&staged_only).unwrap();
+
+        let id = |p: &Path| db.image_id_for_path(p).unwrap().unwrap();
+        let ids = (id(&real), [id(&staged_twin), id(&staged_only)]);
+        (dir, db, root, ids.0, ids.1)
+    }
+
+    #[test]
+    fn staged_rows_are_reported_and_the_real_import_is_not() {
+        let (_dir, db, root, real, staged) = staged();
+        let found: Vec<i64> = db
+            .staged_rows(&[root])
+            .unwrap()
+            .into_iter()
+            .map(|r| r.image_id)
+            .collect();
+        assert_eq!(found, staged.to_vec());
+        assert!(!found.contains(&real), "same hash, but it is the import");
+        // Reporting changed nothing.
+        assert!(staged.iter().all(|id| image_exists(&db, *id)));
+    }
+
+    #[test]
+    fn repairing_staged_rows_deletes_and_tombstones_them() {
+        let (_dir, db, root, real, staged) = staged();
+        let guids: Vec<String> = staged
+            .iter()
+            .map(|id| {
+                db.conn
+                    .query_row("SELECT guid FROM images WHERE id = ?1", params![id], |r| {
+                        r.get(0)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        // Where a peer that already holds the phantoms has pulled up to.
+        let watermark = db
+            .conn
+            .query_row("SELECT COALESCE(MAX(rev), 0) FROM images", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        assert_eq!(db.repair_staged_rows(&[root.clone()]).unwrap(), 2);
+        assert!(staged.iter().all(|id| !image_exists(&db, *id)));
+        assert!(image_exists(&db, real), "the real import survives");
+
+        // The deletes travel: a peer pulling from before the repair is handed
+        // a tombstone for each phantom.
+        let batch = db.collect_changes(watermark, 10_000).unwrap();
+        let mut sent: Vec<&str> = batch.tombstones.iter().map(|t| t.guid.as_str()).collect();
+        sent.sort();
+        let mut want: Vec<&str> = guids.iter().map(String::as_str).collect();
+        want.sort();
+        assert_eq!(sent, want);
+
+        // Idempotent.
+        assert_eq!(db.repair_staged_rows(&[root]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_remote_row_under_a_staging_path_is_not_ours_to_delete() {
+        // On a master the phantoms are remote rows naming the *servant's*
+        // staging path. They leave when the servant's tombstones arrive.
+        let (_dir, db, root, _real, _staged) = staged();
+        db.conn
+            .execute(
+                "INSERT INTO images(path, hash, file_size, added_at, status, filename,
+                                    guid, rev, rev_dev, locality, origin_device)
+                 VALUES (?1, ?2, 9, 100, 'present', 'IMG_0003.HEIC',
+                         'guid-remote', 1, 'dev-mac', 'remote', 'dev-mac')",
+                params![
+                    path_to_db(&root.join("phone-1/DCIM/100APPLE/IMG_0003.HEIC")),
+                    [0x33u8; 32].as_slice()
+                ],
+            )
+            .unwrap();
+        assert_eq!(db.staged_rows(&[root]).unwrap().len(), 2);
     }
 
     #[test]
