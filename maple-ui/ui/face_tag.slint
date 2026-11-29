@@ -2,8 +2,12 @@
 //
 // Shows one untagged face at a time as a square crop centred on the bounding
 // box, padded by one bbox-diameter in every direction (grey-filled where the
-// image doesn't reach).  The assignment panel is always visible; any action
-// (Assign / Delete / Skip) automatically advances to the next face.
+// image doesn't reach), with the detection box drawn over it and the best
+// match's name above the box.
+//
+// Keyboard: Enter approves that match, Backspace/Delete deletes the face
+// (again on a deleted face: restores it), ←/→ browse, Esc leaves the name
+// field.  Handled faces stay in the session, so going back still shows them.
 
 import { Theme } from "theme.slint";
 import { FlatButton } from "widgets.slint";
@@ -26,6 +30,19 @@ export component FaceTagWindow inherits Window {
     in property <int> face-panel-id: -1;
     in property <[FacePersonSuggestion]> face-suggestions;
     in-out property <string> face-name-entry: "";
+    // Detection box inside the crop, normalised to the square.
+    in property <bool> has-box: false;
+    in property <float> box-x1;
+    in property <float> box-y1;
+    in property <float> box-x2;
+    in property <float> box-y2;
+    // Best match, shown above the box; empty when there is none.
+    in property <string> top-name: "";
+    in property <string> top-score: "";
+    // Best match clears the configured similarity threshold.
+    in property <bool> top-strong: false;
+    // What has already happened to this face this session ("" = nothing).
+    in property <string> status-text: "";
 
     // ── Callbacks ─────────────────────────────────────────────────────
     callback back;
@@ -35,6 +52,37 @@ export component FaceTagWindow inherits Window {
     callback face-assign-person(int, int);
     callback face-delete(int);
     callback face-skip(int);
+    callback approve-face;
+
+    public function focus-keys() { keys.focus(); }
+
+    forward-focus: keys;
+
+    keys := FocusScope {
+    key-pressed(event) => {
+        if event.text == Key.Return {
+            root.approve-face();
+            return accept;
+        }
+        if event.text == Key.Backspace || event.text == Key.Delete {
+            root.face-delete(root.face-panel-id);
+            return accept;
+        }
+        if event.text == Key.LeftArrow {
+            root.prev-face();
+            return accept;
+        }
+        if event.text == Key.RightArrow {
+            root.next-face();
+            return accept;
+        }
+        // Bubbles up from the name field when it does not use the key.
+        if event.text == Key.Escape {
+            keys.focus();
+            return accept;
+        }
+        reject
+    }
 
     VerticalLayout {
         // ── Header ────────────────────────────────────────────────────
@@ -82,6 +130,64 @@ export component FaceTagWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 image-fit: contain;
+            }
+
+            // Clicking the photo hands the keyboard back from the name field.
+            TouchArea {
+                clicked => { keys.focus(); }
+            }
+
+            if !root.loading && root.has-box: Rectangle {
+                width: 100%;
+                height: 100%;
+                // Where `image-fit: contain` puts the square crop.
+                property <length> side: min(self.width, self.height);
+                property <length> ox: (self.width - self.side) / 2;
+                property <length> oy: (self.height - self.side) / 2;
+
+                face-box := Rectangle {
+                    x: parent.ox + root.box-x1 * parent.side;
+                    y: parent.oy + root.box-y1 * parent.side;
+                    width: (root.box-x2 - root.box-x1) * parent.side;
+                    height: (root.box-y2 - root.box-y1) * parent.side;
+                    border-width: 2px;
+                    border-radius: 3px;
+                    border-color: root.top-strong ? Theme.accent : #ffffffcc;
+                }
+
+                if root.top-name != "": Rectangle {
+                    x: face-box.x;
+                    y: max(0px, face-box.y - self.height - 4px);
+                    height: 24px;
+                    width: label.preferred-width + 14px;
+                    border-radius: 4px;
+                    background: root.top-strong ? Theme.accent : #000000b0;
+                    label := Text {
+                        text: root.top-score == ""
+                            ? root.top-name
+                            : root.top-name + "  " + root.top-score;
+                        color: #ffffff;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.status-text != "": Rectangle {
+                y: parent.height - self.height - 8px;
+                height: 26px;
+                width: status-label.preferred-width + 16px;
+                border-radius: 4px;
+                background: #000000b0;
+                status-label := Text {
+                    text: root.status-text;
+                    color: #ffffff;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
 
@@ -182,6 +288,11 @@ export component FaceTagWindow inherits Window {
                     HorizontalLayout {
                         spacing: 4px;
                         FlatButton {
+                            text: "Approve ⏎";
+                            enabled: root.top-name != "";
+                            clicked => { root.approve-face(); }
+                        }
+                        FlatButton {
                             text: "Assign";
                             clicked => {
                                 root.face-assign-name(
@@ -195,12 +306,20 @@ export component FaceTagWindow inherits Window {
                             clicked => { root.face-skip(root.face-panel-id); }
                         }
                         FlatButton {
-                            text: "Delete";
+                            text: "Delete ⌫";
                             clicked => { root.face-delete(root.face-panel-id); }
                         }
+                    }
+
+                    Text {
+                        text: "⏎ approve · ⌫ delete · ←/→ browse · Esc leaves the name field";
+                        color: Theme.dim-fg;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
             }
         }
+    }
     }
 }

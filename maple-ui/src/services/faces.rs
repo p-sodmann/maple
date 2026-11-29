@@ -78,6 +78,15 @@ pub fn skip_face(db: &Arc<Mutex<maple_db::Database>>, face_id: i64) {
     }
 }
 
+/// Clear a face's skipped flag, putting it back in the untagged-face queue.
+/// Best-effort (logs on DB error).
+pub fn unskip_face(db: &Arc<Mutex<maple_db::Database>>, face_id: i64) {
+    let guard = lock_db(db);
+    if let Err(e) = guard.mark_face_skipped(face_id, false) {
+        tracing::warn!("unskip_face {face_id}: {e}");
+    }
+}
+
 /// Insert a manually-drawn face box. Returns the new face id on success.
 pub fn insert_face(db: &Arc<Mutex<maple_db::Database>>, image_id: i64, bbox: [f32; 4]) -> Option<i64> {
     lock_db(db)

@@ -271,7 +271,7 @@ impl EmbeddingMatrix {
 
     /// Look up a known person's name by id (no DB access — served from the
     /// full person list captured at build time).
-    fn person_name(&self, person_id: i64) -> Option<&str> {
+    pub fn person_name(&self, person_id: i64) -> Option<&str> {
         self.persons.iter().find(|(pid, _)| *pid == person_id).map(|(_, name)| name.as_str())
     }
 

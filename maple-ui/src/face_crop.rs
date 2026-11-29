@@ -9,6 +9,17 @@ use std::path::Path;
 /// The crop is centred on the face centre.  Padding outside the image is filled
 /// with mid-grey so the face is always at a visually consistent size.
 pub fn extract_crop(path: &Path, bbox: [f32; 4], out_px: u32) -> anyhow::Result<Vec<u8>> {
+    extract_crop_with_box(path, bbox, out_px).map(|(pixels, _)| pixels)
+}
+
+/// [`extract_crop`], plus where the detection box landed inside the crop as
+/// `[x1, y1, x2, y2]` normalised to the output square — what an overlay needs
+/// to draw the box, and only knowable once the source dimensions are.
+pub fn extract_crop_with_box(
+    path: &Path,
+    bbox: [f32; 4],
+    out_px: u32,
+) -> anyhow::Result<(Vec<u8>, [f32; 4])> {
     let rgb = maple_import::decode_image(path)?.into_rgb8();
     let (iw, ih) = rgb.dimensions();
     let [x1, y1, x2, y2] = bbox;
@@ -65,7 +76,14 @@ pub fn extract_crop(path: &Path, bbox: [f32; 4], out_px: u32) -> anyhow::Result<
         out_px,
         image::imageops::FilterType::Lanczos3,
     );
-    Ok(final_img.into_raw())
+    let s = side as f32;
+    let in_crop = [
+        (fx1 - desired_x0 as f32) / s,
+        (fy1 - desired_y0 as f32) / s,
+        (fx2 - desired_x0 as f32) / s,
+        (fy2 - desired_y0 as f32) / s,
+    ];
+    Ok((final_img.into_raw(), in_crop))
 }
 
 #[cfg(test)]
@@ -96,6 +114,17 @@ mod tests {
         assert_eq!(pixels.len(), 32 * 32 * 3);
         // Top-left-most pixel is outside the source image bounds → grey fill.
         assert_eq!(&pixels[0..3], &[64, 64, 64]);
+    }
+
+    #[test]
+    fn box_sits_in_the_middle_third_of_the_crop() {
+        // A square face away from the edges: one diameter of padding on each
+        // side puts the box at exactly [1/3, 2/3] on both axes.
+        let (_dir, path) = create_test_png(300, 300);
+        let (_, b) = extract_crop_with_box(&path, [0.4, 0.4, 0.6, 0.6], 64).unwrap();
+        for (got, want) in b.iter().zip([1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0]) {
+            assert!((got - want).abs() < 0.01, "{b:?}");
+        }
     }
 
     #[test]
