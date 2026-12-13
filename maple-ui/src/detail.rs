@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use maple_db::{FaceDetection, LibraryImage};
 
@@ -53,6 +53,10 @@ struct NavState {
     /// so it outlives the callback that starts it; `Timer` stops itself on
     /// completion but the slot keeps it alive until then.
     rotate_timer: Rc<RefCell<Option<Timer>>>,
+    /// The collection a photo was last added to through the picker — what
+    /// `c` adds to. Lives here because the window (and so this state) is
+    /// built once and only hidden on close, so it lasts the whole process.
+    last_collection: Rc<Cell<Option<i64>>>,
 }
 
 /// The detail window and its shared state.
@@ -121,6 +125,7 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<Detail, slint::PlatformEr
         current_image_id: Rc::new(Cell::new(0)),
         show_all_exif: Rc::new(Cell::new(false)),
         rotate_timer: Rc::new(RefCell::new(None)),
+        last_collection: Rc::new(Cell::new(None)),
     };
 
     wire_navigation(&window, &nav);
@@ -208,10 +213,9 @@ fn wire_collections(window: &DetailWindow, nav: &NavState) {
         let w = window.as_weak();
         let nav = nav.clone();
         move || {
-            let Some(w) = w.upgrade() else { return };
-            let chips = crate::services::collections::load_all_collections(&nav.db);
-            w.set_available_collections(ModelRc::from(Rc::new(VecModel::from(chips))));
-            w.set_add_coll_panel_open(true);
+            if let Some(w) = w.upgrade() {
+                open_collection_picker(&w, &nav);
+            }
         }
     });
 
@@ -219,18 +223,62 @@ fn wire_collections(window: &DetailWindow, nav: &NavState) {
         let w = window.as_weak();
         let nav = nav.clone();
         move |coll_id| {
-            let image_id = match nav.records.borrow().get(nav.index.get()) {
-                Some(rec) => rec.id,
-                None => return,
-            };
+            let Some(image_id) = current_image_id(&nav) else { return };
             if !crate::services::collections::add_image_to_collection(&nav.db, coll_id as i64, image_id) {
                 return;
             }
+            nav.last_collection.set(Some(coll_id as i64));
             if let Some(w) = w.upgrade() {
+                let name = w
+                    .get_available_collections()
+                    .iter()
+                    .find(|c| c.id == coll_id)
+                    .map(|c| c.name)
+                    .unwrap_or_default();
+                w.set_last_collection_name(name);
                 w.set_collection_chips(load_chips(&nav.db, image_id));
             }
         }
     });
+
+    // `c`: add to the remembered collection. With none remembered yet — or
+    // one that has since been deleted — open the picker instead, so the
+    // first press is how a collection gets chosen.
+    window.on_add_to_last_collection({
+        let w = window.as_weak();
+        let nav = nav.clone();
+        move || {
+            use crate::services::collections::{add_image_to_known_collection, QuickAdd};
+            let Some(w) = w.upgrade() else { return };
+            let Some(image_id) = current_image_id(&nav) else { return };
+            let Some(coll_id) = nav.last_collection.get() else {
+                open_collection_picker(&w, &nav);
+                return;
+            };
+            match add_image_to_known_collection(&nav.db, coll_id, image_id) {
+                QuickAdd::Added(name) => {
+                    w.set_last_collection_name(name.into());
+                    w.set_collection_chips(load_chips(&nav.db, image_id));
+                }
+                QuickAdd::AlreadyMember(name) => w.set_last_collection_name(name.into()),
+                QuickAdd::Gone => {
+                    nav.last_collection.set(None);
+                    w.set_last_collection_name("".into());
+                    open_collection_picker(&w, &nav);
+                }
+            }
+        }
+    });
+}
+
+fn current_image_id(nav: &NavState) -> Option<i64> {
+    nav.records.borrow().get(nav.index.get()).map(|rec| rec.id)
+}
+
+fn open_collection_picker(w: &DetailWindow, nav: &NavState) {
+    let chips = crate::services::collections::load_all_collections(&nav.db);
+    w.set_available_collections(ModelRc::from(Rc::new(VecModel::from(chips))));
+    w.set_add_coll_panel_open(true);
 }
 
 // ── Info panel ────────────────────────────────────────────────────

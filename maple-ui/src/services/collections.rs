@@ -112,6 +112,53 @@ pub fn add_image_to_collection(
     true
 }
 
+/// What [`add_image_to_known_collection`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickAdd {
+    /// The image is now a member; carries the collection's current name.
+    Added(String),
+    /// It already was — nothing written, so no rev stamped and no cover
+    /// recomputed (the DB's `INSERT OR IGNORE` stamps before it ignores).
+    AlreadyMember(String),
+    /// The collection no longer exists (deleted here or by a sync pass), or
+    /// the write failed.
+    Gone,
+}
+
+/// Add one image to a collection the caller remembered rather than one the
+/// user just picked: the detail window's `c` key. Re-reads the collection so
+/// a rename shows up and a deletion is reported instead of tripping the FK.
+pub fn add_image_to_known_collection(
+    db: &Arc<Mutex<maple_db::Database>>,
+    collection_id: i64,
+    image_id: i64,
+) -> QuickAdd {
+    let (name, member) = {
+        let g = lock_db(db);
+        let name = match g.collection_by_id(collection_id) {
+            Ok(Some(c)) => c.name,
+            Ok(None) => return QuickAdd::Gone,
+            Err(e) => {
+                tracing::warn!("collection_by_id {collection_id}: {e}");
+                return QuickAdd::Gone;
+            }
+        };
+        let member = g
+            .collections_for_image(image_id)
+            .map(|cs| cs.iter().any(|c| c.id == collection_id))
+            .unwrap_or(false);
+        (name, member)
+    };
+    if member {
+        return QuickAdd::AlreadyMember(name);
+    }
+    if add_image_to_collection(db, collection_id, image_id) {
+        QuickAdd::Added(name)
+    } else {
+        QuickAdd::Gone
+    }
+}
+
 /// Remove one image from a collection and refresh its representative cover.
 /// Returns `false` on DB error (best-effort).
 pub fn remove_image_from_collection(
@@ -216,6 +263,26 @@ mod tests {
         assert_eq!(entries[0].depth, 0);
         assert_eq!(entries[1].depth, 1);
         assert_eq!(entries[1].parent_id, 2);
+    }
+
+    #[test]
+    fn quick_add_adds_once_then_reports_membership_then_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = dir.path().join("photo.jpg");
+        let db = maple_db::Database::open(&dir.path().join("library.db")).expect("open db");
+        db.insert_image_with_raw(&img, &[7u8; 32], 17, None).expect("seed image");
+        let image_id = db.image_id_for_path(&img).expect("query").expect("row");
+        let coll_id = db.create_collection("Trip", "#336699", None).expect("collection");
+        let db = Arc::new(Mutex::new(db));
+
+        assert_eq!(add_image_to_known_collection(&db, coll_id, image_id), QuickAdd::Added("Trip".into()));
+        assert_eq!(
+            add_image_to_known_collection(&db, coll_id, image_id),
+            QuickAdd::AlreadyMember("Trip".into())
+        );
+
+        lock_db(&db).delete_collection(coll_id).expect("delete");
+        assert_eq!(add_image_to_known_collection(&db, coll_id, image_id), QuickAdd::Gone);
     }
 
     #[test]
