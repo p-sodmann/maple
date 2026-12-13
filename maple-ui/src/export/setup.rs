@@ -136,7 +136,7 @@ pub(crate) fn open(input: SetupInput, is_dark: bool) {
             output,
             defaults: prefs.defaults,
             library_dir: input.library_dir,
-            env: EnhanceEnv::locate(None),
+            env: super::enhance::locate(),
             unavailable: None,
             generation,
         });
@@ -379,10 +379,7 @@ fn preflight(st: &SetupState) -> Preflight {
     let enh = &st.defaults.enhancement;
     match &st.env {
         None if enh.needs_worker() => {
-            notices.push(notice(
-                2,
-                "Enhancement needs the local tools in scripts/enhance (run `uv sync` there). Set Super-resolution to Off and Denoise to 0% for a plain export.",
-            ));
+            notices.push(notice(2, super::enhance::not_installed_message()));
             blocked = true;
         }
         None => notices.push(notice(0, "Plain export — no Python or AI models needed.")),

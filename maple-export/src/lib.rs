@@ -8,6 +8,7 @@ pub mod adjust;
 pub mod enhance_env;
 pub mod export;
 pub mod geometry;
+pub mod looks;
 pub mod naming;
 pub mod preflight;
 pub mod queue;

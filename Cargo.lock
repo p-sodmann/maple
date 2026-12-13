@@ -3409,6 +3409,7 @@ dependencies = [
  "blake3",
  "image",
  "kamadak-exif",
+ "libc",
  "maple-import",
  "serde",
  "serde_json",

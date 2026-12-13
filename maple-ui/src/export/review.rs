@@ -581,8 +581,8 @@ fn blocker(r: &Review, e: &Edits) -> Option<String> {
             return Some("The crop shows empty corners — turn on Auto-crop or shrink the crop.".into());
         }
     if e.enhancement.needs_worker() {
-        match maple_export::enhance_env::EnhanceEnv::locate(None) {
-            None => return Some("Enhancement needs scripts/enhance with its .venv — set the model to Off and Denoise to 0 for a plain export.".into()),
+        match super::enhance::locate() {
+            None => return Some(super::enhance::not_installed_message()),
             Some(env) => {
                 for f in env.check(&e.enhancement) {
                     if let maple_export::enhance_env::Readiness::Missing(m) = f {

@@ -860,6 +860,32 @@ single binary; the backend is fixed at compile time.
   partial file, `JobQueue::reconcile` marks an interrupted job saved only if
   its file exists, and a retry reuses the reserved name. **State is JSON in
   `config_dir()/exports/`**, not `settings.toml` (non-atomic, eats comments).
+  **A photo's look outlives its session** (`maple_export::looks`,
+  `exports/looks.json`): framing and adjustments, keyed by the display
+  file's BLAKE3 — a rotation rewrites the file, and a crop stored as frame
+  fractions must not land on different pixels. Recorded on every
+  `Manager::save` for drafts that are reviewed or submitted; seeded into a
+  new interactive session in `export::begin`. Enhancement and size are
+  deliberately *not* carried (setup chose them for this export), and
+  automatic sessions neither read nor write it, or one would record "no
+  crop" over every crop. A look equal to the session defaults deletes the
+  entry, which is what makes **Reset** forget.
+  **A silent worker is killed, a slow one is not** (`WorkerHandle::call`):
+  stdout is read on its own thread into a channel and `call` waits with
+  `recv_timeout`, so the limit is on *silence* (30 min, `MAPLE_ENHANCE_TIMEOUT_SECS`;
+  5 min to reach `ready`), never on a job's total length — any event resets it.
+  That only works because the worker keeps talking where it would otherwise go
+  quiet: `keepalive` beats around downloads (Kandinsky is 8 GB), and SeedVR2,
+  a subprocess with no protocol of its own, is watched through its scratch
+  directory and reported per finished tile. The worker is spawned in its own
+  **process group** and killed with `kill(-pgid)`, because killing the Python
+  alone leaves the SeedVR2 grandchild holding the GPU. **Install location**:
+  `scripts/bundle-macos.sh` copies the unignored `scripts/enhance` files into
+  `Maple.app/Contents/Resources/enhance`, but a signed bundle cannot hold a
+  venv, so they are never run from there — `install.sh` copies them to
+  `config_dir()/enhance` and runs `uv sync`, the last place `locate` looks, and
+  the "not installed" message names the bundled installer when there is one.
+  `ai_available()` caches only a *yes*, so installing needs no restart.
   The GPU acceptance test is `#[ignore]`d:
   `cargo test -p maple-ui --lib -- --ignored mixed_batch --nocapture`.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.

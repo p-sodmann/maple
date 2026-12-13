@@ -17,6 +17,13 @@ Protocol, version 1. One JSON object per line.
             {"v":1, "id":..., "event":"stage", "stage":"denoise"}
             {"v":1, "id":..., "event":"done", "output":..., "sr_weights":...}
             {"v":1, "id":..., "event":"failed", "error":"..."}
+            {"v":1, "id":..., "event":"alive"}       while downloading
+Maple stops a worker that says nothing for too long (a hang, not a slow
+job), so a long step must show that it is moving. Downloads send "alive"
+every few seconds, since they cannot hang silently (the HTTP client has its
+own timeouts); SeedVR2 reports each finished tile as a "stage". Inference
+itself sends nothing: a model that stops making progress is the case the
+timeout exists for, and a heartbeat beside it would hide that.
 Images travel as float32 HWC .npy files in a directory Maple chooses, never
 through the pipe. stdout carries protocol only: file descriptor 1 is pointed
 at stderr before anything else runs, so logging, library chatter and the
@@ -28,10 +35,13 @@ when the backend changes, or before SeedVR2 (its own process needs the VRAM).
 """
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import os
 import sys
+import tempfile
+import threading
 import traceback
 from pathlib import Path
 
@@ -49,9 +59,72 @@ import enhance as e  # noqa: E402
 from sr_backends import Kandinsky, RealESRGAN, SeedVR2  # noqa: E402
 
 
+_emit_lock = threading.Lock()
+_current = {"id": None}  # the request being served, for events from helper threads
+ALIVE_SECS = 10.0
+PROGRESS_POLL_SECS = 2.0
+
+
 def emit(**msg) -> None:
-    _proto.write(json.dumps({"v": PROTOCOL, **msg}) + "\n")
-    _proto.flush()
+    line = json.dumps({"v": PROTOCOL, **msg}) + "\n"
+    with _emit_lock:  # helper threads emit too
+        _proto.write(line)
+        _proto.flush()
+
+
+def stage(text: str) -> None:
+    emit(id=_current["id"], event="stage", stage=text)
+
+
+@contextlib.contextmanager
+def keepalive(text: str, every: float | None = None):
+    """Announce `text` and send "alive" until the block ends. Only for work
+    that cannot hang silently, such as a download."""
+    stage(text)
+    done = threading.Event()
+    period = ALIVE_SECS if every is None else every
+
+    def beat():
+        while not done.wait(period):
+            emit(id=_current["id"], event="alive")
+
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        done.set()
+        t.join()
+
+
+def seedvr2_outputs(root: Path) -> int:
+    """Generated tiles so far under SeedVR2's scratch tree (inputs excluded)."""
+    return sum(1 for p in root.rglob("*.png")
+               if p.parent.name.startswith("sv_out") or p.parent.name.endswith("_upscaled"))
+
+
+@contextlib.contextmanager
+def tile_progress(root: Path, label: str, every: float | None = None):
+    """Report each tile SeedVR2 finishes as a stage: real progress, so a
+    long run keeps Maple's timeout satisfied and a stuck one does not."""
+    done = threading.Event()
+    period = PROGRESS_POLL_SECS if every is None else every
+
+    def watch():
+        seen = 0
+        while not done.wait(period):
+            n = seedvr2_outputs(root)
+            if n > seen:
+                seen = n
+                stage(f"{label} · {n} tile{'s' if n != 1 else ''} done")
+
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        done.set()
+        t.join()
 
 
 def args_for(opts: dict) -> "argparse.Namespace":  # noqa: F821
@@ -89,13 +162,24 @@ class Models:
     def mk(self, key_or_path: str, cls=e.Net, **kw):
         k = (key_or_path, cls.__name__, tuple(sorted(kw.items())))
         if k not in self.nets:
-            p = Path(key_or_path) if key_or_path not in e.MODELS else e.ensure_model(key_or_path, self.mdir)
+            if key_or_path in e.MODELS:
+                name = e.MODELS[key_or_path][1]
+                if (self.mdir / name).is_file():
+                    p = e.ensure_model(key_or_path, self.mdir)
+                else:
+                    with keepalive(f"downloading {name}"):
+                        p = e.ensure_model(key_or_path, self.mdir)
+            else:
+                p = Path(key_or_path)
             self.nets[k] = cls(p, self.device, self.fp16, 512, 32, **kw)
         return self.nets[k]
 
     def kandinsky_pipe(self, creativity: int) -> Kandinsky:
         if self.kandinsky is None:
             self.kandinsky = Kandinsky(self.mdir / e.KANDINSKY_MODEL, self.device, not self.fp16, creativity)
+        if not self.kandinsky.has_files():
+            with keepalive("downloading Kandinsky ImageSR 2.0 (about 8 GB)"):
+                self.kandinsky.ensure_files()
         self.kandinsky.creativity = creativity
         return self.kandinsky
 
@@ -124,7 +208,7 @@ class Worker:
             self.models.release()
         self.last_backend = backend
 
-    def restore(self, req: dict, stage) -> dict:
+    def restore(self, req: dict, stage=stage) -> dict:
         opts = req.get("options", {})
         args = args_for(opts)
         img = np.load(req["input"])
@@ -138,7 +222,7 @@ class Worker:
             np.save(weights, np.ascontiguousarray(sr_weights, dtype=np.float32))
         return {"output": req["output"], "sr_weights": weights}
 
-    def upscale(self, req: dict, stage) -> dict:
+    def upscale(self, req: dict, stage=stage) -> dict:
         opts = req.get("options", {})
         args = args_for(opts)
         backend_name = opts.get("backend") or "off"
@@ -156,8 +240,21 @@ class Worker:
             backend = self.models.kandinsky_pipe(args.kandinsky_creativity)
         sr_weights = np.load(req["sr_weights"]) if req.get("sr_weights") else None
         stage(f"upscaling ({backend_name})" if args.sr_strength else "resizing")
-        result = e.upscale_stage(j, args, backend, baseline, self.models.mdir, self.device,
-                                 sr_weights, bool(opts.get("use_sr", True)))
+        run = lambda: e.upscale_stage(j, args, backend, baseline, self.models.mdir, self.device,  # noqa: E731
+                                      sr_weights, bool(opts.get("use_sr", True)))
+        if backend_name == "seedvr2" and args.sr_strength:
+            # SeedVR2 stages its tiles under tempfile's directory: point that
+            # at this job's scratch folder so the tiles can be counted.
+            scratch = Path(req["output"]).parent / "seedvr2"
+            scratch.mkdir(parents=True, exist_ok=True)
+            saved, tempfile.tempdir = tempfile.tempdir, str(scratch)
+            try:
+                with tile_progress(scratch, "upscaling (seedvr2)"):
+                    result = run()
+            finally:
+                tempfile.tempdir = saved
+        else:
+            result = run()
         if result.shape[:2] != (th, tw):
             result = e.resize(result, tw, th)
         np.save(req["output"], np.ascontiguousarray(result, dtype=np.float32))
@@ -189,7 +286,8 @@ def serve(stdin=sys.stdin, model_dir: Path | None = None, device: str = "auto") 
             if handler is None:
                 raise ValueError(f"unknown op {op!r}")
             e.log(f"  [worker] {jid}: {op}")
-            result = handler(req, lambda s: emit(id=jid, event="stage", stage=s))
+            _current["id"] = jid
+            result = handler(req, stage)
             emit(id=jid, event="done", **result)
         except SystemExit as exc:  # enhance.py reports some failures this way
             emit(id=jid, event="failed", error=str(exc) or "stopped")

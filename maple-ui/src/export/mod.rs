@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maple_export::queue::Resubmit;
+use maple_export::looks::Looks;
 use maple_export::store::{State, Store};
 use maple_export::{Counts, Job, Mode, Session};
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
@@ -33,6 +34,8 @@ pub(crate) mod setup;
 pub(crate) struct Manager {
     pub store: Store,
     pub state: State,
+    /// Framing and colour per photo, carried from one export to the next.
+    looks: Looks,
     pub thumbs: Option<Arc<maple_db::ThumbnailCache>>,
     dispatcher: dispatch::Dispatcher,
     ai: Option<bool>,
@@ -88,8 +91,9 @@ pub(crate) fn init(window: &AppWindow, thumbs: Arc<maple_db::ThumbnailCache>) {
     if let Err(e) = store.save_state(&state) {
         tracing::warn!("export: could not save state: {e}");
     }
+    let looks = store.load_looks();
     let dispatcher = dispatch::Dispatcher::start(Box::new(AppExecutor { worker: enhance::WorkerHandle::default() }));
-    MANAGER.with(|m| *m.borrow_mut() = Some(Manager { store, state, thumbs: Some(thumbs), dispatcher, ai: None }));
+    MANAGER.with(|m| *m.borrow_mut() = Some(Manager { store, state, looks, thumbs: Some(thumbs), dispatcher, ai: None }));
     SHELL.with(|s| *s.borrow_mut() = Some(window.as_weak()));
 
     // Drain the worker's events and dispatch the next job. Cheap when idle.
@@ -122,24 +126,50 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Manager) -> R) -> R {
 impl Manager {
     /// Persist the session and queue. Failures are logged, not fatal: the
     /// export itself is unaffected, only restart recovery would be.
-    pub fn save(&self) {
+    pub fn save(&mut self) {
         if let Err(e) = self.store.save_state(&self.state) {
             tracing::warn!("export: could not save state: {e}");
+        }
+        if let Some(s) = &self.state.session
+            && self.looks.absorb(s)
+            && let Err(e) = self.store.save_looks(&self.looks)
+        {
+            tracing::warn!("export: could not save remembered edits: {e}");
         }
     }
 }
 
-/// Whether the enhancement tooling is installed (checked once per run).
+/// Whether the enhancement tooling is installed. A "yes" is remembered; a
+/// "no" is asked again (a few `stat`s), so running install.sh while Maple
+/// is open takes effect without a restart.
 pub(crate) fn ai_available() -> bool {
-    with(|m| *m.ai.get_or_insert_with(|| maple_export::enhance_env::EnhanceEnv::locate(None).is_some()))
+    with(|m| {
+        if m.ai != Some(true) {
+            m.ai = Some(enhance::locate().is_some());
+        }
+        m.ai == Some(true)
+    })
 }
 
 /// Install a confirmed session (replacing any previous one; its jobs stay
-/// queued — they hold their own copies of everything they need). Automatic
-/// sessions submit every photo now, in snapshot order.
-pub(crate) fn begin(session: Session) {
+/// queued — they hold their own copies of everything they need). Photos
+/// edited in an earlier export start from their remembered look
+/// (interactive only). Automatic sessions submit every photo now, in
+/// snapshot order.
+pub(crate) fn begin(mut session: Session) {
     let automatic = session.mode == Mode::Automatic;
     with(|m| {
+        // Whatever the outgoing session decided is recorded before it goes.
+        if let Some(old) = &m.state.session
+            && m.looks.absorb(old)
+            && let Err(e) = m.store.save_looks(&m.looks)
+        {
+            tracing::warn!("export: could not save remembered edits: {e}");
+        }
+        let n = m.looks.seed(&mut session);
+        if n > 0 {
+            tracing::info!("export: {n} photo(s) start from the edits of an earlier export");
+        }
         m.state.session = Some(session);
         if automatic {
             let s = m.state.session.as_mut().expect("just set");

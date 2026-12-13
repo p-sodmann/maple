@@ -21,7 +21,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use image::{ImageBuffer, Luma, Rgb, Rgba, Rgba32FImage};
 use serde_json::{json, Value};
@@ -37,19 +39,35 @@ use crate::settings::{Enhancement, FaceModel, JpegRepair, SrBackend};
 pub const PROTOCOL: u64 = 1;
 const SCRIPT: &str = "maple_worker.py";
 
+/// How long the worker may say nothing before it counts as hung. Not a
+/// limit on a job's length: every stage, every SeedVR2 tile and every
+/// download heartbeat resets it, so only a worker that has stopped making
+/// progress reaches it. `MAPLE_ENHANCE_TIMEOUT_SECS` overrides it.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Starting Python, torch and the GPU runtime, before the first "ready".
+pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// The worker process, started on first use and kept for the next photo.
 pub struct WorkerHandle {
     env: Option<EnhanceEnv>,
+    /// Searched when `env` is not given and nothing else is found: where an
+    /// installed copy lives (the app's config dir, for a bundled Maple).
+    also: Vec<PathBuf>,
     log: PathBuf,
     proc: Option<Proc>,
     /// Extra environment for the child (tests pin the device).
     vars: Vec<(String, String)>,
+    idle: Duration,
+    start_limit: Duration,
 }
 
 struct Proc {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// Parsed protocol lines, read on their own thread so a silent worker
+    /// can be timed out instead of blocking the dispatcher forever. The
+    /// channel closes when the worker's stdout does.
+    events: Receiver<Value>,
 }
 
 impl WorkerHandle {
@@ -57,11 +75,29 @@ impl WorkerHandle {
     /// output that is not protocol (logs, tracebacks, SeedVR2) is appended
     /// to `log`.
     pub fn new(env: Option<EnhanceEnv>, log: PathBuf) -> Self {
-        Self { env, log, proc: None, vars: Vec::new() }
+        let idle = std::env::var("MAPLE_ENHANCE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .map_or(DEFAULT_IDLE_TIMEOUT, Duration::from_secs);
+        Self { env, also: Vec::new(), log, proc: None, vars: Vec::new(), idle, start_limit: DEFAULT_START_TIMEOUT }
     }
 
     pub fn with_var(mut self, k: &str, v: &str) -> Self {
         self.vars.push((k.into(), v.into()));
+        self
+    }
+
+    /// Also look for an installed environment in `dir`.
+    pub fn search_also(mut self, dir: PathBuf) -> Self {
+        self.also.push(dir);
+        self
+    }
+
+    /// Override the inactivity limits (tests use short ones).
+    pub fn with_timeouts(mut self, idle: Duration, start: Duration) -> Self {
+        self.idle = idle;
+        self.start_limit = start;
         self
     }
 
@@ -72,9 +108,9 @@ impl WorkerHandle {
     fn start(&mut self) -> Result<&mut Proc, String> {
         if self.proc.is_none() {
             if self.env.is_none() {
-                self.env = EnhanceEnv::locate(None);
+                self.env = EnhanceEnv::locate(None).or_else(|| self.also.iter().find_map(|d| EnhanceEnv::at(d)));
             }
-            let env = self.env.as_ref().ok_or("the enhancement environment (scripts/enhance with its .venv) was not found")?;
+            let env = self.env.as_ref().ok_or("the enhancement tools are not installed (see the export guide)")?;
             if let Some(dir) = self.log.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -91,25 +127,44 @@ impl WorkerHandle {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::from(log))
                 .env("PYTHONUNBUFFERED", "1");
+            // Its own process group, so stopping it also stops whatever it
+            // started (SeedVR2 runs as a separate process).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
             for (k, v) in &self.vars {
                 cmd.env(k, v);
             }
             let mut child = cmd.spawn().map_err(|e| format!("could not start the enhancement worker: {e}"))?;
             let stdin = child.stdin.take().ok_or("worker has no stdin")?;
-            let stdout = BufReader::new(child.stdout.take().ok_or("worker has no stdout")?);
-            let mut p = Proc { child, stdin, stdout };
-            match read_event(&mut p.stdout) {
-                Some(v) if v["event"] == "ready" => {
+            let stdout = child.stdout.take().ok_or("worker has no stdout")?;
+            let (tx, events) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("enhance-worker-out".into())
+                .spawn(move || {
+                    let mut r = BufReader::new(stdout);
+                    while let Some(v) = read_event(&mut r) {
+                        if tx.send(v).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            let mut p = Proc { child, stdin, events };
+            match p.events.recv_timeout(self.start_limit) {
+                Ok(v) if v["event"] == "ready" => {
                     tracing::info!("enhancement worker ready on {}", v["device"].as_str().unwrap_or("?"));
                 }
                 other => {
-                    let _ = p.child.kill();
-                    let _ = p.child.wait();
-                    return Err(format!(
-                        "the enhancement worker did not start ({}) — see {}",
-                        other.map_or("no answer".into(), |v| v.to_string()),
-                        self.log.display()
-                    ));
+                    kill(&mut p.child);
+                    let why = match other {
+                        Ok(v) => v.to_string(),
+                        Err(RecvTimeoutError::Timeout) => format!("no answer in {}", human(self.start_limit)),
+                        Err(RecvTimeoutError::Disconnected) => "it exited".into(),
+                    };
+                    return Err(format!("the enhancement worker did not start ({why}) — see {}", self.log.display()));
                 }
             }
             self.proc = Some(p);
@@ -118,26 +173,38 @@ impl WorkerHandle {
     }
 
     /// Send one request and wait for its answer, reporting stages. A worker
-    /// that hangs up is dropped, so the next call starts a fresh one.
+    /// that hangs up, or says nothing for longer than the inactivity limit,
+    /// is stopped and dropped, so the next call starts a fresh one.
     pub fn call(&mut self, mut req: Value, progress: &mut dyn FnMut(&str)) -> Result<Value, String> {
         req["v"] = json!(PROTOCOL);
         let id = req["id"].clone();
         let log = self.log.display().to_string();
+        let idle = self.idle;
         let p = self.start()?;
         let sent = writeln!(p.stdin, "{req}").and_then(|_| p.stdin.flush());
         let result = match sent {
             Err(e) => Err(format!("the enhancement worker stopped unexpectedly ({e}) — see {log}")),
             Ok(()) => loop {
-                match read_event(&mut p.stdout) {
-                    None => break Err(format!("the enhancement worker stopped unexpectedly — see {log}")),
-                    Some(v) if v["id"] != id => continue,
-                    Some(v) => match v["event"].as_str() {
+                match p.events.recv_timeout(idle) {
+                    Err(RecvTimeoutError::Disconnected) => {
+                        break Err(format!("the enhancement worker stopped unexpectedly — see {log}"));
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        break Err(format!(
+                            "the enhancement worker stopped responding (nothing for {}) and was stopped — see {log}",
+                            human(idle)
+                        ));
+                    }
+                    // Anything from the worker proves it is alive; only
+                    // this request's answer ends the wait.
+                    Ok(v) if v["id"] != id => continue,
+                    Ok(v) => match v["event"].as_str() {
                         Some("stage") => progress(v["stage"].as_str().unwrap_or("enhancing")),
                         Some("done") => break Ok(v),
                         Some("failed") => {
                             return Err(v["error"].as_str().unwrap_or("enhancement failed").to_string());
                         }
-                        _ => {}
+                        _ => {} // "alive"
                     },
                 }
             },
@@ -148,22 +215,26 @@ impl WorkerHandle {
         result
     }
 
-    /// End the worker (it would otherwise hold its weights).
+    /// End the worker (it would otherwise hold its weights): ask, then make
+    /// sure — a hung worker does not read its stdin.
     pub fn stop(&mut self) {
         if let Some(mut p) = self.proc.take() {
             let _ = writeln!(p.stdin, "{}", json!({ "v": PROTOCOL, "op": "shutdown" }));
             let _ = p.stdin.flush();
             drop(p.stdin);
-            // A moment to exit cleanly, then make sure.
             for _ in 0..20 {
                 if matches!(p.child.try_wait(), Ok(Some(_))) {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = p.child.kill();
-            let _ = p.child.wait();
+            kill(&mut p.child);
         }
+    }
+
+    /// The worker's process id while it runs.
+    pub fn pid(&self) -> Option<u32> {
+        self.proc.as_ref().map(|p| p.child.id())
     }
 }
 
@@ -173,7 +244,28 @@ impl Drop for WorkerHandle {
     }
 }
 
-fn read_event(r: &mut BufReader<ChildStdout>) -> Option<Value> {
+/// Kill the worker and its process group (anything it started).
+fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The worker leads its own group (`process_group(0)`), so its pid
+        // is the group id.
+        let pgid = child.id() as libc::pid_t;
+        // SAFETY: plain syscall on a group this handle created.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn human(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 120 { format!("{} min", s / 60) } else if s >= 1 { format!("{s} s") } else { format!("{} ms", d.as_millis()) }
+}
+
+fn read_event(r: &mut impl BufRead) -> Option<Value> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -436,6 +528,90 @@ done
         std::fs::write(&py, script).unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
         EnhanceEnv::at(dir).expect("fake env")
+    }
+
+    /// A fake environment whose "python" runs `body` (sh) for each start.
+    /// `$n` is the start count; `{d}` is the env dir.
+    #[cfg(unix)]
+    fn scripted_env(dir: &Path, body: &str) -> EnhanceEnv {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir.join(".venv/bin")).unwrap();
+        std::fs::write(dir.join("enhance.py"), "").unwrap();
+        std::fs::write(dir.join(SCRIPT), "").unwrap();
+        let py = dir.join(".venv/bin/python");
+        let script = format!(
+            "#!/bin/sh\ncount=\"{d}/starts\"\nn=$(cat \"$count\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$count\"\n{body}\n",
+            d = dir.display(),
+            body = body.replace("{d}", &dir.display().to_string())
+        );
+        std::fs::write(&py, script).unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        EnhanceEnv::at(dir).expect("fake env")
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A worker that goes silent is stopped after the inactivity limit —
+    /// together with anything it started — and the next call gets a fresh
+    /// one. A worker that keeps reporting is never cut off, however long
+    /// the job runs.
+    #[test]
+    #[cfg(unix)]
+    fn a_silent_worker_is_stopped_and_a_talking_one_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        let env = scripted_env(
+            d.path(),
+            r#"echo '{"v":1,"event":"ready","device":"fake"}'
+while read -r line; do
+  id=$(echo "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  if [ "$n" = 1 ]; then
+    # Hang: start a "SeedVR2" of our own, then say nothing.
+    sleep 300 & echo $! > "{d}/grandchild"
+    echo $$ > "{d}/worker"
+    sleep 300
+  fi
+  # Slow but talking: 1.2 s of work, a heartbeat every 0.2 s.
+  for i in 1 2 3 4 5 6; do sleep 0.2; echo '{"v":1,"id":"'$id'","event":"alive"}'; done
+  echo '{"v":1,"id":"'$id'","event":"done"}'
+done"#,
+        );
+        let mut w = WorkerHandle::new(Some(env), d.path().join("worker.log"))
+            .with_timeouts(Duration::from_millis(600), Duration::from_secs(10));
+
+        let t = std::time::Instant::now();
+        let err = w.call(json!({ "id": "job-1", "op": "upscale" }), &mut |_| {}).unwrap_err();
+        assert!(err.contains("stopped responding"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(5), "gave up after the limit, not after the hang");
+        assert!(!w.is_running());
+        let pid = |f: &str| std::fs::read_to_string(d.path().join(f)).unwrap().trim().parse::<i32>().unwrap();
+        let (worker, grandchild) = (pid("worker"), pid("grandchild"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while (alive(worker) || alive(grandchild)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(worker), "the hung worker was killed");
+        assert!(!alive(grandchild), "and so was what it had started");
+
+        // Twice the inactivity limit of work, kept alive by heartbeats.
+        let v = w.call(json!({ "id": "job-2", "op": "upscale" }), &mut |_| {}).unwrap();
+        assert_eq!(v["event"], "done");
+        assert_eq!(std::fs::read_to_string(d.path().join("starts")).unwrap().trim(), "2");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_that_never_starts_is_given_up_on() {
+        let d = tempfile::tempdir().unwrap();
+        let env = scripted_env(d.path(), "sleep 300");
+        let mut w = WorkerHandle::new(Some(env), d.path().join("worker.log"))
+            .with_timeouts(Duration::from_secs(10), Duration::from_millis(400));
+        let err = w.call(json!({ "id": "job-1", "op": "restore" }), &mut |_| {}).unwrap_err();
+        assert!(err.contains("did not start") && err.contains("no answer"), "{err}");
+        assert!(!w.is_running());
     }
 
     #[test]

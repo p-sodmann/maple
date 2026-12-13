@@ -117,5 +117,63 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(w.models.nets), 0, "SeedVR2 gets the VRAM")
 
 
+class ProgressTests(unittest.TestCase):
+    """What keeps Maple's inactivity timeout satisfied: heartbeats only
+    around downloads, and SeedVR2's finished tiles as real progress."""
+
+    def capture(self):
+        out = io.StringIO()
+        p = patch.object(mw, "_proto", out)
+        p.start()
+        self.addCleanup(p.stop)
+        mw._current["id"] = "job-9"
+        return lambda: [json.loads(l) for l in out.getvalue().splitlines()]
+
+    def test_keepalive_beats_until_the_block_ends(self):
+        events = self.capture()
+        import time
+        with mw.keepalive("downloading x", every=0.02):
+            time.sleep(0.15)
+        n = len(events())
+        evs = events()
+        self.assertEqual(evs[0], {"v": 1, "id": "job-9", "event": "stage", "stage": "downloading x"})
+        self.assertGreaterEqual(sum(e["event"] == "alive" for e in evs), 3)
+        time.sleep(0.08)
+        self.assertEqual(len(events()), n, "no beats after the block")
+
+    def test_seedvr2_tiles_are_reported_as_they_finish(self):
+        events = self.capture()
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "enhance_x" / "sv_in_0").mkdir(parents=True)
+            (root / "enhance_x" / "sv_out_0").mkdir(parents=True)
+            (root / "enhance_x" / "sv_in_0" / "a.png").write_bytes(b"in")  # inputs don't count
+            with mw.tile_progress(root, "upscaling (seedvr2)", every=0.02):
+                for k in range(3):
+                    time.sleep(0.06)
+                    (root / "enhance_x" / "sv_out_0" / f"t{k}.png").write_bytes(b"out")
+                time.sleep(0.06)
+        stages = [e["stage"] for e in events() if e["event"] == "stage"]
+        self.assertEqual(stages, ["upscaling (seedvr2) · 1 tile done", "upscaling (seedvr2) · 2 tiles done",
+                                  "upscaling (seedvr2) · 3 tiles done"])
+
+    def test_a_missing_model_is_announced_while_it_downloads(self):
+        events = self.capture()
+
+        class Fake:
+            def __init__(self, *a, **kw):
+                pass
+
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(mw, "ALIVE_SECS", 0.02), \
+                patch.object(mw.e, "ensure_model", side_effect=lambda k, d: __import__("time").sleep(0.1) or Path(td) / "x"):
+            w = mw.Worker(Path(td), "cpu")
+            w.models.mk("scunet", Fake)
+        evs = events()
+        self.assertEqual(evs[0]["stage"], "downloading scunet_color_real_psnr.pth")
+        self.assertTrue(any(e["event"] == "alive" for e in evs))
+
+
 if __name__ == "__main__":
     unittest.main()
