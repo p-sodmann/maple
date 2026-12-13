@@ -18,6 +18,7 @@ mod date;
 mod debug_compare;
 mod detail;
 mod device_source;
+mod export;
 mod face_crop;
 mod face_overlay;
 mod face_tag;
@@ -274,6 +275,10 @@ pub fn run() -> anyhow::Result<()> {
     // ── Other secondary windows ────────────────────────────────────
     wire_secondary_windows(&window, &ctx);
 
+    // ── Collection export ──────────────────────────────────────────
+    export::init(&window, cache.clone());
+    wire_export(&window, &ctx);
+
     // ── Sync status pill ───────────────────────────────────────────
     // Held for the life of `run`: a `slint::Timer` that is dropped stops, so
     // letting this handle fall out of scope would freeze the pill on whatever
@@ -388,6 +393,64 @@ fn wire_theme(window: &AppWindow) {
         debug_compare::set_dark(is_dark);
         import::set_dark(is_dark);
         path_template_window::set_dark(is_dark);
+        export::set_dark(is_dark);
+    });
+}
+
+/// "Export collection…" in the Library header: snapshot what the user is
+/// looking at and open the setup modal. The member list comes from the
+/// database rather than from the grid, which pages and collapses stacks.
+fn wire_export(window: &AppWindow, ctx: &AppCtx) {
+    window.on_library_export_collection({
+        let db = ctx.db.clone();
+        let grid = ctx.grid.clone();
+        let current_query = ctx.current_query.clone();
+        let select_target = ctx.select_target.clone();
+        let w = ctx.window.clone();
+        move || {
+            let Some(win) = w.upgrade() else { return };
+            let cid = win.get_library_collection_view_id() as i64;
+            if cid < 0 {
+                return;
+            }
+            let order = if win.get_date_view_on() {
+                maple_db::SearchOrder::TakenDesc
+            } else {
+                maple_db::SearchOrder::AddedDesc
+            };
+            let local_only = current_query.borrow().local_only;
+            let (name, members) = {
+                let g = maple_db::lock_db(&db);
+                let name = g.collection_by_id(cid).ok().flatten().map(|c| c.name).unwrap_or_default();
+                let members = g.collection_export_members(cid, order, false).unwrap_or_else(|e| {
+                    tracing::error!("export: could not list collection {cid}: {e}");
+                    Vec::new()
+                });
+                (name, members)
+            };
+            // In select-mode the ticks describe a subset only when they are
+            // not simply mirroring this collection's own membership.
+            let selected = (win.get_library_select_mode() && select_target.get() != Some(cid))
+                .then(|| grid.selected_ids())
+                .filter(|ids| !ids.is_empty());
+            export::setup::open(
+                export::setup::SetupInput {
+                    collection_id: cid,
+                    collection_name: name,
+                    members,
+                    local_only,
+                    selected,
+                    library_dir: maple_state::Settings::load().library_dir,
+                },
+                win.get_dark(),
+            );
+        }
+    });
+    // The header's queue indicator reopens the session's review window,
+    // which is also where the queue is paused, retried and cancelled.
+    window.on_export_queue_clicked({
+        let w = ctx.window.clone();
+        move || export::review::open(w.upgrade().is_some_and(|w| w.get_dark()))
     });
 }
 

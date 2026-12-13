@@ -112,6 +112,11 @@ face detection models must be supplied manually.
   OpenAI-compatible server (e.g. [LM Studio](https://lmstudio.ai)) over HTTP,
   configured via `server_url` and `model`.
 
+- **Export enhancement** (optional): denoising and super-resolution when
+  you export a collection run through the Python tools in `scripts/enhance`
+  (`uv sync --locked --extra all --extra kandinsky`), not through ONNX. Plain
+  exports need none of it. See [Exporting a collection](docs/exporting.md).
+
 All settings live in `~/.config/maple/settings.toml`, written on first
 launch from `maple-state/defaults.toml`.
 

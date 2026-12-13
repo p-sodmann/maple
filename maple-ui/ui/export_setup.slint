@@ -1,0 +1,395 @@
+// Collection export — setup modal.
+//
+// Confirms scope, destination, naming, format, metadata policy, mode and the
+// initial enhancement settings. Rust owns every value: each control reports
+// an edit and Rust writes the resulting state back (including the filename
+// preview and the preflight notices), so what is shown is always what will
+// be submitted. Cancelling creates nothing.
+import { Theme } from "theme.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { DialogButton, OptionChip, SectionCaption, CheckRow, ValueSlider, Notice, NoticeRow } from "export_widgets.slint";
+
+export struct ScopeOption {
+    label: string,
+    count: int,
+}
+
+component Card inherits Rectangle {
+    background: Theme.surface;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.border;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        @children
+    }
+}
+
+component ModeCard inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> active;
+    callback clicked;
+
+    horizontal-stretch: 1;
+    min-height: 96px;
+    border-radius: Theme.radius-btn;
+    background: root.active ? Theme.accent-tint : (ta.has-hover ? Theme.border.with-alpha(0.4) : Theme.field);
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.border;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            color: root.active ? Theme.accent-text : Theme.ink;
+            font-size: 14px;
+            font-weight: 700;
+        }
+        Text {
+            text: root.detail;
+            color: Theme.ink-2;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component ScopeRow inherits Rectangle {
+    in property <ScopeOption> option;
+    in property <bool> active;
+    callback clicked;
+    height: 32px;
+    border-radius: Theme.radius-btn;
+    background: root.active ? Theme.accent-tint : (ta.has-hover ? Theme.border.with-alpha(0.4) : transparent);
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px; spacing: 10px;
+        Rectangle {
+            width: 15px; height: 15px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1.5px;
+            border-color: root.active ? Theme.accent : Theme.ink-3;
+            Rectangle {
+                width: 7px; height: 7px;
+                x: 4px; y: 4px;
+                border-radius: 4px;
+                background: root.active ? Theme.accent : transparent;
+            }
+        }
+        Text {
+            text: root.option.label;
+            color: root.active ? Theme.accent-text : Theme.ink;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: root.option.count == 1 ? "1 photo" : root.option.count + " photos";
+            color: Theme.ink-3;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component FieldLabel inherits Text {
+    color: Theme.ink-2;
+    font-size: 12.5px;
+    width: 116px;
+    vertical-alignment: center;
+}
+
+export component ExportSetupWindow inherits Window {
+    title: "Maple — Export Collection";
+    preferred-width: 620px;
+    preferred-height: 760px;
+    min-width: 520px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-size: 14px;
+
+    in-out property <bool> dark <=> Theme.dark;
+
+    in property <string> collection-name: "";
+    in property <[ScopeOption]> scopes: [];
+    in property <int> scope-index: 0;
+    in property <int> mode: 0;            // 0 interactive, 1 automatic
+
+    in property <string> dest-dir: "";
+    in property <string> filename-template: "{name}";
+    in property <string> filename-preview: "";
+    in property <string> naming-help: "";
+    in property <int> format-index: 0;    // JPEG, PNG, WebP, TIFF 16-bit
+    in property <bool> format-uses-quality: true;
+    in property <float> quality: 92;
+    in property <bool> keep-exif: true;
+    in property <bool> strip-gps: true;
+
+    in property <float> denoise: 0;       // percent
+    in property <int> backend-index: 0;   // Off, Real-ESRGAN, SeedVR2, Kandinsky
+    in property <int> scale-index: 0;     // 1×, 2×, 4×
+    in property <string> max-edge: "";
+    in property <bool> ai-available: false;
+    in property <string> backend-note: "";
+
+    in property <[Notice]> notices: [];
+    in property <bool> can-submit: false;
+    in property <string> primary-label: "Review photos";
+
+    callback scope-chosen(int);
+    callback mode-chosen(int);
+    callback browse-dest;
+    callback template-edited(string);
+    callback format-chosen(int);
+    callback quality-edited(float);
+    callback keep-exif-toggled(bool);
+    callback strip-gps-toggled(bool);
+    callback denoise-edited(float);
+    callback backend-chosen(int);
+    callback scale-chosen(int);
+    callback max-edge-edited(string);
+    callback submit;
+    callback cancel;
+
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // Header
+            Rectangle {
+                height: 64px;
+                HorizontalLayout {
+                    padding-left: Theme.content-pad; padding-right: Theme.content-pad;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: "Export collection";
+                            color: Theme.ink;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.collection-name + " · "
+                                + (root.scopes.length > 0 ? root.scopes[0].count : 0)
+                                + (root.scopes.length > 0 && root.scopes[0].count == 1 ? " photo" : " photos");
+                            color: Theme.ink-3;
+                            font-size: 12.5px;
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: Theme.content-pad;
+                    spacing: 14px;
+
+                    // ── Scope ─────────────────────────────────────
+                    if root.scopes.length > 1: Card {
+                        SectionCaption { text: "WHAT TO EXPORT"; }
+                        for s[i] in root.scopes: ScopeRow {
+                            option: s;
+                            active: i == root.scope-index;
+                            clicked => { root.scope-chosen(i); }
+                        }
+                    }
+
+                    // ── Mode ──────────────────────────────────────
+                    Card {
+                        SectionCaption { text: "MODE"; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            ModeCard {
+                                title: "Interactive";
+                                detail: "Review each photo: crop, straighten, adjust colour and enhancement, then Export & Next.";
+                                active: root.mode == 0;
+                                clicked => { root.mode-chosen(0); }
+                            }
+                            ModeCard {
+                                title: "Automatic";
+                                detail: "Apply one configuration to every photo and keep the original framing.";
+                                active: root.mode == 1;
+                                clicked => { root.mode-chosen(1); }
+                            }
+                        }
+                    }
+
+                    // ── Output ────────────────────────────────────
+                    Card {
+                        SectionCaption { text: "OUTPUT"; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FieldLabel { text: "Destination"; }
+                            Text {
+                                text: root.dest-dir == "" ? "No folder chosen" : root.dest-dir;
+                                color: root.dest-dir == "" ? Theme.ink-3 : Theme.ink;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            DialogButton {
+                                text: "Choose…";
+                                clicked => { root.browse-dest(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FieldLabel { text: "File name"; }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                text: root.filename-template;
+                                edited(t) => { root.template-edited(t); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FieldLabel { text: ""; }
+                            VerticalLayout {
+                                spacing: 2px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: root.filename-preview;
+                                    color: Theme.ink-2;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.naming-help;
+                                    color: Theme.ink-3;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            FieldLabel { text: "Format"; }
+                            for f[i] in ["JPEG", "PNG", "WebP", "TIFF 16-bit"]: OptionChip {
+                                text: f;
+                                active: i == root.format-index;
+                                clicked => { root.format-chosen(i); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.format-uses-quality: ValueSlider {
+                            label: "Quality";
+                            value: root.quality;
+                            minimum: 50; maximum: 100; neutral: 92;
+                            step: 1; fine-step: 1;
+                            edited(v) => { root.quality-edited(v); }
+                        }
+                        CheckRow {
+                            text: "Keep camera metadata (date, camera, exposure)";
+                            checked: root.keep-exif;
+                            toggled(v) => { root.keep-exif-toggled(v); }
+                        }
+                        CheckRow {
+                            text: "Remove location (GPS)";
+                            checked: root.strip-gps;
+                            enabled: root.keep-exif;
+                            toggled(v) => { root.strip-gps-toggled(v); }
+                        }
+                    }
+
+                    // ── Enhancement defaults ──────────────────────
+                    Card {
+                        SectionCaption { text: root.mode == 0 ? "INITIAL ENHANCEMENT" : "ENHANCEMENT"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            FieldLabel { text: "Super-resolution"; }
+                            for b[i] in ["Off", "Real-ESRGAN", "SeedVR2", "Kandinsky"]: OptionChip {
+                                text: b;
+                                active: i == root.backend-index;
+                                enabled: i == 0 || root.ai-available;
+                                clicked => { root.backend-chosen(i); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            FieldLabel { text: "Scale"; }
+                            for s[i] in ["1×", "2×", "4×"]: OptionChip {
+                                text: s;
+                                active: i == root.scale-index;
+                                clicked => { root.scale-chosen(i); }
+                            }
+                            Rectangle { width: 12px; }
+                            Text {
+                                text: "Longest edge";
+                                color: Theme.ink-2;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                width: 90px;
+                                placeholder-text: "no limit";
+                                text: root.max-edge;
+                                input-type: number;
+                                edited(t) => { root.max-edge-edited(t); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        ValueSlider {
+                            label: "Denoise";
+                            value: root.denoise;
+                            minimum: 0; maximum: 100; neutral: 0;
+                            step: 5; fine-step: 1;
+                            unit: "%";
+                            enabled: root.ai-available;
+                            edited(v) => { root.denoise-edited(v); }
+                        }
+                        if root.backend-note != "": Text {
+                            text: root.backend-note;
+                            color: Theme.ink-3;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    // ── Preflight ─────────────────────────────────
+                    if root.notices.length > 0: Card {
+                        SectionCaption { text: "CHECKS"; }
+                        for n in root.notices: NoticeRow { notice: n; }
+                    }
+                }
+            }
+
+            // Footer
+            Rectangle {
+                height: 60px;
+                Rectangle { y: 0; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    padding-left: Theme.content-pad; padding-right: Theme.content-pad;
+                    padding-top: 13px; padding-bottom: 13px;
+                    spacing: 10px;
+                    Rectangle { horizontal-stretch: 1; }
+                    DialogButton {
+                        text: "Cancel";
+                        clicked => { root.cancel(); }
+                    }
+                    DialogButton {
+                        text: root.primary-label;
+                        primary: true;
+                        enabled: root.can-submit;
+                        clicked => { root.submit(); }
+                    }
+                }
+            }
+        }
+    }
+}

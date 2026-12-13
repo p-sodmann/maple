@@ -1,0 +1,1013 @@
+// Collection export — interactive review window.
+//
+// Layout: preview with its toolbar and the filmstrip on the left, every
+// per-photo control in one scrolling column on the right, and a full-width
+// footer with the output size and the navigation/submission buttons.
+//
+// Rust owns all state. The preview is rendered in Rust at exactly the
+// pixel size this window reports (see `area-px-w`), and the crop overlay is
+// drawn here from the frame rectangle and crop fractions Rust hands back.
+// Drags report a handle and a delta from where the drag began; Rust applies
+// the aspect constraint and writes the result back, so the overlay can
+// never disagree with what will be exported. Nothing here runs a model.
+import { Theme } from "theme.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
+import { DialogButton, OptionChip, SectionCaption, CheckRow, ValueSlider } from "export_widgets.slint";
+
+export struct FilmItem {
+    index: int,
+    image: image,
+    loaded: bool,
+    // 0 untouched, 1 queued, 2 running, 3 saved, 4 failed, 5 skipped,
+    // 6 cancelled, 7 edited (draft differs from defaults, not submitted).
+    state: int,
+    current: bool,
+}
+
+component IconButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tooltip;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    callback clicked;
+    height: 28px;
+    min-width: label.preferred-width + 18px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: root.active ? Theme.accent-tint : (ta.has-hover && root.enabled ? Theme.border.with-alpha(0.6) : Theme.field);
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.border;
+    label := Text {
+        text: root.text;
+        color: root.active ? Theme.accent-text : Theme.ink;
+        font-size: 12.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One crop handle. Reports drag begin/move/end with the pointer delta from
+// the press, in frame fractions.
+component CropHandle inherits TouchArea {
+    in property <int> handle;
+    in property <length> frame-w;
+    in property <length> frame-h;
+    in property <bool> visual: true;
+    callback drag(int, float, float, int);
+
+    // Measured in window coordinates: the handle is bound to the crop and
+    // moves while it is dragged, so its own `mouse-x - pressed-x` would be
+    // the motion since the last redraw rather than since the press.
+    property <length> start-x;
+    property <length> start-y;
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down {
+            self.start-x = self.absolute-position.x + self.mouse-x;
+            self.start-y = self.absolute-position.y + self.mouse-y;
+            root.drag(root.handle, 0, 0, 0);
+        } else if e.kind == PointerEventKind.up {
+            root.drag(root.handle, (self.absolute-position.x + self.mouse-x - self.start-x) / max(1px, root.frame-w),
+                (self.absolute-position.y + self.mouse-y - self.start-y) / max(1px, root.frame-h), 2);
+        }
+    }
+    moved => {
+        if self.pressed {
+            root.drag(root.handle, (self.absolute-position.x + self.mouse-x - self.start-x) / max(1px, root.frame-w),
+                (self.absolute-position.y + self.mouse-y - self.start-y) / max(1px, root.frame-h), 1);
+        }
+    }
+    if root.visual: Rectangle {
+        x: (parent.width - 12px) / 2;
+        y: (parent.height - 12px) / 2;
+        width: 12px; height: 12px;
+        background: #FFFFFF;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: #00000060;
+    }
+}
+
+component FilmCell inherits Rectangle {
+    in property <FilmItem> item;
+    callback clicked;
+    width: 64px;
+    height: 64px;
+    border-radius: 8px;
+    clip: true;
+    background: Theme.placeholder-bg;
+    border-width: root.item.current ? 2px : 0;
+    border-color: Theme.accent;
+    Image {
+        width: 100%; height: 100%;
+        source: root.item.image;
+        image-fit: cover;
+        opacity: root.item.state == 5 || root.item.state == 6 ? 0.45 : 1.0;
+    }
+    if !root.item.loaded: Text {
+        text: root.item.index + 1;
+        color: Theme.ink-3;
+        font-size: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    // Status badge
+    if root.item.state != 0: Rectangle {
+        x: parent.width - 20px; y: 3px;
+        width: 17px; height: 17px;
+        border-radius: 9px;
+        background: root.item.state == 3 ? Theme.success
+            : root.item.state == 4 ? Theme.rejected
+            : root.item.state == 2 ? Theme.accent
+            : root.item.state == 7 ? Theme.marked
+            : #000000A0;
+        Text {
+            text: root.item.state == 1 ? "…" : root.item.state == 2 ? "↻" : root.item.state == 3 ? "✓"
+                : root.item.state == 4 ? "!" : root.item.state == 5 ? "–" : root.item.state == 6 ? "×" : "•";
+            color: #FFFFFF;
+            font-size: 10px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component ExportReviewWindow inherits Window {
+    title: "Maple — Export Review";
+    preferred-width: 1280px;
+    preferred-height: 860px;
+    min-width: 900px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-size: 14px;
+
+    in-out property <bool> dark <=> Theme.dark;
+
+    // ── Header ────────────────────────────────────────────────────
+    in property <string> collection-name;
+    in property <string> position-label;      // "07 / 42"
+    in property <string> filename;
+    in property <string> photo-status;         // "Queued as IMG_2074.jpg" / ""
+    in property <string> queue-label;          // "4 saved · 1 running · 1 queued"
+    in property <bool> queue-paused;
+    in property <bool> queue-has-failed;
+
+    // ── Preview ───────────────────────────────────────────────────
+    in property <image> preview;
+    in property <bool> loading;
+    in property <string> error-text;
+    in property <string> preview-label;
+    // Where the whole (rotated) frame sits in the preview area, and where
+    // the rendered image sits; both in logical px relative to the area.
+    in property <length> frame-x;
+    in property <length> frame-y;
+    in property <length> frame-w;
+    in property <length> frame-h;
+    in property <length> img-x;
+    in property <length> img-y;
+    in property <length> img-w;
+    in property <length> img-h;
+    in property <int> zoom-mode;               // 0 fit, 1 100 %
+    in-out property <bool> holding-original;
+
+    // Effective crop (frame fractions) and whether it is exportable.
+    in property <float> crop-l: 0;
+    in property <float> crop-t: 0;
+    in property <float> crop-r: 1;
+    in property <float> crop-b: 1;
+    in property <bool> crop-valid: true;
+    in-out property <bool> line-tool;
+    in property <string> line-proposal;        // "" or "−2.35°"
+
+    // The preview area's size, for Rust to render to.
+    out property <int> area-px-w: preview-area.width / 1px;
+    out property <int> area-px-h: preview-area.height / 1px;
+
+    // ── Framing ───────────────────────────────────────────────────
+    in property <float> angle;
+    in property <bool> auto-crop: true;
+    in property <bool> flip-h;
+    in property <bool> flip-v;
+    in property <bool> aspect-swappable;
+    in property <int> aspect-index;            // 0 Free, 1 Original, 2 1:1, 3 4:5, 4 3:2, 5 Custom
+    in property <string> custom-w: "16";
+    in property <string> custom-h: "9";
+
+    // ── Adjustments ───────────────────────────────────────────────
+    in property <float> temperature;
+    in property <float> brightness;
+    in property <float> contrast;
+    in property <float> saturation;
+    in property <float> shadows;
+    in property <float> highlights;
+
+    // ── Enhancement ───────────────────────────────────────────────
+    in property <bool> ai-available;
+    in property <float> denoise;               // percent
+    in property <int> backend-index;           // Off, Real-ESRGAN, SeedVR2, Kandinsky
+    in property <int> scale-index;             // 1×, 2×, 4×
+    in property <string> max-edge;
+    in property <float> sr-strength;           // percent
+    in property <float> creativity;
+    in property <float> kandinsky-guard;
+    in property <bool> seedvr2-guard-auto: true;
+    in property <float> seedvr2-guard;
+    in property <bool> adaptive;
+    in property <int> jpeg-repair;             // 0 auto, 1 off, 2 always
+    in property <bool> auto-tone;
+    in property <bool> faces;
+    in-out property <bool> advanced-open;
+    in property <string> backend-note;
+
+    // ── Footer ────────────────────────────────────────────────────
+    in property <string> output-label;
+    in property <string> status-text;
+    in property <bool> status-error;
+    in property <bool> can-back;
+    in property <string> primary-label: "Export & Next →";
+    in property <bool> primary-enabled: true;
+    in property <bool> can-skip: true;
+
+    in property <[FilmItem]> film: [];
+    in property <int> current-index;
+    in property <int> remaining-count;        // for "Apply to remaining"
+    in-out property <bool> apply-confirm-open;
+    in-out property <bool> queue-open;
+
+    callback area-resized(int, int);
+    callback zoom-chosen(int);
+    callback pan(length, length);
+    callback original-held(bool);
+    callback crop-drag(int, float, float, int);
+    callback line-drawn(float, float, float, float);
+    callback line-apply;
+    callback line-cancel;
+
+    callback turn(int);                        // -1 left, +1 right
+    callback flip(int);                        // 0 horizontal, 1 vertical
+    callback angle-edited(float);
+    callback auto-crop-toggled(bool);
+    callback aspect-chosen(int);
+    callback aspect-swap();
+    callback custom-aspect-edited(string, string);
+    callback reset-framing;
+
+    callback adjust-edited(int, float);        // 0 temp … 5 highlights
+    callback reset-adjustments;
+
+    callback denoise-edited(float);
+    callback backend-chosen(int);
+    callback scale-chosen(int);
+    callback max-edge-edited(string);
+    callback sr-strength-edited(float);
+    callback creativity-edited(float);
+    callback kandinsky-guard-edited(float);
+    callback seedvr2-guard-auto-toggled(bool);
+    callback seedvr2-guard-edited(float);
+    callback adaptive-toggled(bool);
+    callback jpeg-repair-chosen(int);
+    callback auto-tone-toggled(bool);
+    callback faces-toggled(bool);
+    callback apply-to-remaining;
+
+    callback go-to(int);
+    callback back;
+    callback skip;
+    callback reset-photo;
+    callback primary;
+    callback save-close;
+
+    callback queue-pause-toggled;
+    callback queue-retry-failed;
+    callback queue-cancel-pending;
+    callback queue-open-folder;
+
+    changed area-px-w => { root.area-resized(root.area-px-w, root.area-px-h); }
+    changed area-px-h => { root.area-resized(root.area-px-w, root.area-px-h); }
+
+    property <bool> dragging-crop;
+    property <length> line-x0;
+    property <length> line-y0;
+    property <length> line-x1;
+    property <length> line-y1;
+    property <bool> line-active;
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.apply-confirm-open { root.apply-confirm-open = false; return accept; }
+                if root.queue-open { root.queue-open = false; return accept; }
+                if root.line-tool { root.line-cancel(); return accept; }
+                root.save-close();
+                return accept;
+            }
+            if event.text == Key.PageDown { root.skip(); return accept; }
+            if event.text == Key.PageUp { root.back(); return accept; }
+            reject
+        }
+
+        VerticalLayout {
+            // ── Header ────────────────────────────────────────────
+            Rectangle {
+                height: 52px;
+                background: Theme.surface;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 18px;
+                    spacing: 18px;
+                    Text {
+                        text: root.collection-name;
+                        color: Theme.ink;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        max-width: 260px;
+                    }
+                    Text {
+                        text: root.position-label;
+                        color: Theme.ink-2;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.filename;
+                        color: Theme.ink-2;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if root.photo-status != "": Text {
+                        text: root.photo-status;
+                        color: Theme.accent-text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        width: queue-text.preferred-width + 20px;
+                        y: (parent.height - 30px) / 2;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: queue-ta.has-hover ? Theme.field : transparent;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        queue-text := Text {
+                            text: root.queue-label == "" ? "Queue empty" : root.queue-label + (root.queue-paused ? " · paused" : "");
+                            color: Theme.ink-2;
+                            font-size: 12.5px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        queue-ta := TouchArea { clicked => { root.queue-open = !root.queue-open; } }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                // ── Left column: toolbar, preview, filmstrip ──────
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding: 12px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        IconButton { text: "Fit"; active: root.zoom-mode == 0; clicked => { root.zoom-chosen(0); } }
+                        IconButton { text: "100%"; active: root.zoom-mode == 1; clicked => { root.zoom-chosen(1); } }
+                        Rectangle {
+                            height: 28px;
+                            min-width: hold-text.preferred-width + 18px;
+                            horizontal-stretch: 0;
+                            border-radius: 7px;
+                            background: root.holding-original ? Theme.accent-tint : (hold-ta.has-hover ? Theme.border.with-alpha(0.6) : Theme.field);
+                            border-width: 1px;
+                            border-color: root.holding-original ? Theme.accent : Theme.border;
+                            hold-text := Text {
+                                text: "Hold for original";
+                                color: Theme.ink;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            hold-ta := TouchArea {
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.down {
+                                        root.holding-original = true;
+                                        root.original-held(true);
+                                    } else if e.kind == PointerEventKind.up {
+                                        root.holding-original = false;
+                                        root.original-held(false);
+                                    }
+                                }
+                            }
+                        }
+                        IconButton {
+                            text: "Straighten by line";
+                            active: root.line-tool;
+                            clicked => {
+                                if root.line-tool { root.line-cancel(); } else { root.line-tool = true; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.line-proposal != "": HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Rotate to " + root.line-proposal + "?";
+                                color: Theme.ink;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+                            IconButton { text: "Apply"; active: true; clicked => { root.line-apply(); } }
+                            IconButton { text: "Cancel"; clicked => { root.line-cancel(); } }
+                        }
+                    }
+
+                    preview-area := Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: Theme.radius-card;
+                        background: Theme.dark ? #0F0D0B : #2A2622;
+                        clip: true;
+
+                        // Pan surface (100 % mode), under everything else.
+                        pan-ta := TouchArea {
+                            enabled: root.zoom-mode == 1 && !root.line-tool;
+                            mouse-cursor: root.zoom-mode == 1 ? MouseCursor.grab : MouseCursor.default;
+                            property <length> last-x;
+                            property <length> last-y;
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    self.last-x = self.mouse-x;
+                                    self.last-y = self.mouse-y;
+                                }
+                            }
+                            moved => {
+                                root.pan(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+                                self.last-x = self.mouse-x;
+                                self.last-y = self.mouse-y;
+                            }
+                        }
+
+                        Image {
+                            x: root.img-x; y: root.img-y;
+                            width: root.img-w; height: root.img-h;
+                            source: root.preview;
+                            image-fit: fill;
+                        }
+
+                        // Crop overlay: dim outside, frame, thirds grid.
+                        property <length> cx0: root.frame-x + root.frame-w * root.crop-l;
+                        property <length> cy0: root.frame-y + root.frame-h * root.crop-t;
+                        property <length> cx1: root.frame-x + root.frame-w * root.crop-r;
+                        property <length> cy1: root.frame-y + root.frame-h * root.crop-b;
+                        property <color> dim: #000000A0;
+
+                        if !root.holding-original: Rectangle { x: 0; y: 0; width: parent.width; height: max(0px, parent.cy0); background: parent.dim; }
+                        if !root.holding-original: Rectangle { x: 0; y: parent.cy1; width: parent.width; height: max(0px, parent.height - parent.cy1); background: parent.dim; }
+                        if !root.holding-original: Rectangle { x: 0; y: parent.cy0; width: max(0px, parent.cx0); height: max(0px, parent.cy1 - parent.cy0); background: parent.dim; }
+                        if !root.holding-original: Rectangle { x: parent.cx1; y: parent.cy0; width: max(0px, parent.width - parent.cx1); height: max(0px, parent.cy1 - parent.cy0); background: parent.dim; }
+
+                        if !root.holding-original: Rectangle {
+                            x: parent.cx0; y: parent.cy0;
+                            width: parent.cx1 - parent.cx0;
+                            height: parent.cy1 - parent.cy0;
+                            border-width: 1.5px;
+                            border-color: root.crop-valid ? #FFFFFFE0 : Theme.rejected;
+
+                            if root.dragging-crop: Rectangle { x: parent.width / 3; width: 1px; background: #FFFFFF70; }
+                            if root.dragging-crop: Rectangle { x: parent.width * 2 / 3; width: 1px; background: #FFFFFF70; }
+                            if root.dragging-crop: Rectangle { y: parent.height / 3; height: 1px; background: #FFFFFF70; }
+                            if root.dragging-crop: Rectangle { y: parent.height * 2 / 3; height: 1px; background: #FFFFFF70; }
+                        }
+
+                        // Handles (interior first so the edges sit above it).
+                        if root.zoom-mode == 0 && !root.line-tool && !root.holding-original: CropHandle {
+                            handle: 0; visual: false;
+                            frame-w: root.frame-w; frame-h: root.frame-h;
+                            x: parent.cx0 + 10px; y: parent.cy0 + 10px;
+                            width: max(0px, parent.cx1 - parent.cx0 - 20px);
+                            height: max(0px, parent.cy1 - parent.cy0 - 20px);
+                            mouse-cursor: MouseCursor.move;
+                            drag(h, dx, dy, ph) => {
+                                root.dragging-crop = ph != 2;
+                                root.crop-drag(h, dx, dy, ph);
+                            }
+                        }
+                        for h in [
+                            { id: 1, fx: 0.0, fy: 0.0 }, { id: 2, fx: 0.5, fy: 0.0 }, { id: 3, fx: 1.0, fy: 0.0 },
+                            { id: 4, fx: 1.0, fy: 0.5 }, { id: 5, fx: 1.0, fy: 1.0 }, { id: 6, fx: 0.5, fy: 1.0 },
+                            { id: 7, fx: 0.0, fy: 1.0 }, { id: 8, fx: 0.0, fy: 0.5 },
+                        ]: CropHandle {
+                            visible: root.zoom-mode == 0 && !root.line-tool && !root.holding-original;
+                            enabled: self.visible;
+                            handle: h.id;
+                            frame-w: root.frame-w; frame-h: root.frame-h;
+                            width: 24px; height: 24px;
+                            x: parent.cx0 + (parent.cx1 - parent.cx0) * h.fx - 12px;
+                            y: parent.cy0 + (parent.cy1 - parent.cy0) * h.fy - 12px;
+                            mouse-cursor: h.id == 1 || h.id == 5 ? MouseCursor.nwse-resize
+                                : h.id == 3 || h.id == 7 ? MouseCursor.nesw-resize
+                                : h.id == 2 || h.id == 6 ? MouseCursor.ns-resize : MouseCursor.ew-resize;
+                            drag(hid, dx, dy, ph) => {
+                                root.dragging-crop = ph != 2;
+                                root.crop-drag(hid, dx, dy, ph);
+                            }
+                        }
+
+                        // Straighten-by-line: draw a line along a horizon.
+                        if root.line-tool: TouchArea {
+                            mouse-cursor: MouseCursor.crosshair;
+                            pointer-event(e) => {
+                                if e.kind == PointerEventKind.down {
+                                    root.line-active = true;
+                                    root.line-x0 = self.mouse-x; root.line-y0 = self.mouse-y;
+                                    root.line-x1 = self.mouse-x; root.line-y1 = self.mouse-y;
+                                } else if e.kind == PointerEventKind.up && root.line-active {
+                                    root.line-active = false;
+                                    root.line-drawn(
+                                        (root.line-x0 - root.frame-x) / max(1px, root.frame-w),
+                                        (root.line-y0 - root.frame-y) / max(1px, root.frame-h),
+                                        (root.line-x1 - root.frame-x) / max(1px, root.frame-w),
+                                        (root.line-y1 - root.frame-y) / max(1px, root.frame-h));
+                                }
+                            }
+                            moved => {
+                                root.line-x1 = self.mouse-x;
+                                root.line-y1 = self.mouse-y;
+                            }
+                        }
+                        if root.line-tool && (root.line-active || root.line-proposal != ""): Path {
+                            x: 0; y: 0;
+                            width: parent.width; height: parent.height;
+                            viewbox-width: self.width / 1px;
+                            viewbox-height: self.height / 1px;
+                            stroke: Theme.marked;
+                            stroke-width: 2px;
+                            MoveTo { x: root.line-x0 / 1px; y: root.line-y0 / 1px; }
+                            LineTo { x: root.line-x1 / 1px; y: root.line-y1 / 1px; }
+                        }
+
+                        // Label: this is an editing preview, not the final render.
+                        Rectangle {
+                            x: 10px;
+                            y: parent.height - 34px;
+                            height: 24px;
+                            width: plabel.preferred-width + 16px;
+                            border-radius: 6px;
+                            background: #000000A0;
+                            visible: plabel.text != "";
+                            plabel := Text {
+                                text: root.holding-original ? "Original · same framing" : root.preview-label;
+                                color: #FFFFFF;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.loading: Text {
+                            text: "Loading…";
+                            color: #FFFFFFC0;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if root.error-text != "": Text {
+                            x: 20px; width: parent.width - 40px;
+                            text: root.error-text;
+                            color: #FFB4A8;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Filmstrip
+                    film-flick := Flickable {
+                        height: 72px;
+                        viewport-width: max(self.width, root.film.length * 70px);
+                        viewport-x: min(0px, max(self.width - self.viewport-width,
+                            self.width / 2 - root.current-index * 70px - 32px));
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            for it in root.film: FilmCell {
+                                item: it;
+                                clicked => { root.go-to(it.index); }
+                            }
+                        }
+                    }
+                }
+
+                // ── Right column: controls ────────────────────────
+                Rectangle {
+                    width: 330px;
+                    background: Theme.surface;
+                    Rectangle { x: 0; width: 1px; background: Theme.border; }
+                    ScrollView {
+                        // Pin the content to the visible width, or the
+                        // panel lays out at its preferred width and the
+                        // right-hand controls are clipped.
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 9px;
+
+                            // FRAMING
+                            HorizontalLayout {
+                                SectionCaption { text: "FRAMING"; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                IconButton { text: "Reset"; clicked => { root.reset-framing(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                IconButton { text: "↶ 90°"; clicked => { root.turn(-1); } }
+                                IconButton { text: "↷ 90°"; clicked => { root.turn(1); } }
+                                IconButton { text: "⇆"; active: root.flip-h; clicked => { root.flip(0); } }
+                                IconButton { text: "⇅"; active: root.flip-v; clicked => { root.flip(1); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            ValueSlider {
+                                label: "Straighten";
+                                value: root.angle;
+                                minimum: -15; maximum: 15; neutral: 0;
+                                step: 0.1; fine-step: 0.01;
+                                decimals: 2;
+                                unit: "°";
+                                edited(v) => { root.angle-edited(v); }
+                            }
+                            CheckRow {
+                                text: "Auto-crop rotated corners";
+                                checked: root.auto-crop;
+                                toggled(v) => { root.auto-crop-toggled(v); }
+                            }
+                            // Two rows: six chips do not fit the panel's width.
+                            // Indices stay those of `aspect-index`.
+                            HorizontalLayout {
+                                spacing: 5px;
+                                for a in [{ i: 0, t: "Free" }, { i: 2, t: "1:1" }, { i: 3, t: "4:5" }, { i: 4, t: "3:2" }]: OptionChip {
+                                    text: a.t;
+                                    active: a.i == root.aspect-index;
+                                    clicked => { root.aspect-chosen(a.i); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 5px;
+                                for a in [{ i: 1, t: "Original" }, { i: 5, t: "Custom" }]: OptionChip {
+                                    text: a.t;
+                                    active: a.i == root.aspect-index;
+                                    clicked => { root.aspect-chosen(a.i); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                // Portrait ⇄ landscape for a fixed ratio.
+                                if root.aspect-swappable: IconButton {
+                                    text: "⇄ Swap";
+                                    tooltip: "Swap portrait and landscape";
+                                    clicked => { root.aspect-swap(); }
+                                }
+                            }
+                            if root.aspect-index == 5: HorizontalLayout {
+                                spacing: 6px;
+                                cw := LineEdit {
+                                    width: 64px;
+                                    text: root.custom-w;
+                                    input-type: decimal;
+                                    edited(t) => { root.custom-aspect-edited(t, ch.text); }
+                                }
+                                Text { text: ":"; color: Theme.ink-2; vertical-alignment: center; }
+                                ch := LineEdit {
+                                    width: 64px;
+                                    text: root.custom-h;
+                                    input-type: decimal;
+                                    edited(t) => { root.custom-aspect-edited(cw.text, t); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+
+                            Rectangle { height: 6px; }
+                            // ADJUSTMENTS
+                            HorizontalLayout {
+                                SectionCaption { text: "ADJUSTMENTS"; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                IconButton { text: "Reset"; clicked => { root.reset-adjustments(); } }
+                            }
+                            ValueSlider { label: "Temperature"; value: root.temperature; edited(v) => { root.adjust-edited(0, v); } }
+                            ValueSlider { label: "Brightness"; value: root.brightness; edited(v) => { root.adjust-edited(1, v); } }
+                            ValueSlider { label: "Contrast"; value: root.contrast; edited(v) => { root.adjust-edited(2, v); } }
+                            ValueSlider { label: "Saturation"; value: root.saturation; edited(v) => { root.adjust-edited(3, v); } }
+                            ValueSlider { label: "Shadows"; value: root.shadows; edited(v) => { root.adjust-edited(4, v); } }
+                            ValueSlider { label: "Highlights"; value: root.highlights; edited(v) => { root.adjust-edited(5, v); } }
+
+                            Rectangle { height: 6px; }
+                            // ENHANCEMENT
+                            SectionCaption { text: "ENHANCEMENT"; }
+                            ValueSlider {
+                                label: "Denoise";
+                                value: root.denoise;
+                                minimum: 0; maximum: 100; neutral: 0;
+                                step: 5; fine-step: 1; unit: "%";
+                                enabled: root.ai-available;
+                                edited(v) => { root.denoise-edited(v); }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Model"; width: 92px; color: Theme.ink-2; font-size: 12.5px; vertical-alignment: center; }
+                                model-btn := Rectangle {
+                                    height: 28px;
+                                    horizontal-stretch: 1;
+                                    border-radius: 7px;
+                                    background: model-ta.has-hover ? Theme.border.with-alpha(0.6) : Theme.field;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding-left: 10px; padding-right: 10px;
+                                        Text {
+                                            text: ["Off", "Real-ESRGAN", "SeedVR2", "Kandinsky"][root.backend-index];
+                                            color: Theme.ink;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Text { text: "▾"; color: Theme.ink-3; vertical-alignment: center; }
+                                    }
+                                    model-ta := TouchArea { clicked => { model-popup.show(); } }
+                                    model-popup := PopupWindow {
+                                        y: parent.height + 2px;
+                                        width: parent.width;
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            drop-shadow-blur: 8px;
+                                            drop-shadow-color: #00000030;
+                                            VerticalLayout {
+                                                padding: 4px;
+                                                for m[i] in ["Off", "Real-ESRGAN", "SeedVR2", "Kandinsky ImageSR 2.0"]: Rectangle {
+                                                    height: 30px;
+                                                    border-radius: 6px;
+                                                    opacity: i == 0 || root.ai-available ? 1.0 : 0.4;
+                                                    background: mta.has-hover ? Theme.accent-tint : transparent;
+                                                    Text {
+                                                        x: 10px;
+                                                        text: m;
+                                                        color: i == root.backend-index ? Theme.accent-text : Theme.ink;
+                                                        font-size: 12.5px;
+                                                        font-weight: i == root.backend-index ? 700 : 500;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    mta := TouchArea {
+                                                        enabled: i == 0 || root.ai-available;
+                                                        clicked => { root.backend-chosen(i); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 5px;
+                                Text { text: "Scale"; width: 92px; color: Theme.ink-2; font-size: 12.5px; vertical-alignment: center; }
+                                for s[i] in ["1×", "2×", "4×"]: OptionChip {
+                                    text: s;
+                                    active: i == root.scale-index;
+                                    clicked => { root.scale-chosen(i); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Longest edge"; width: 92px; color: Theme.ink-2; font-size: 12.5px; vertical-alignment: center; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "no limit";
+                                    text: root.max-edge;
+                                    input-type: number;
+                                    edited(t) => { root.max-edge-edited(t); }
+                                }
+                            }
+                            if root.backend-index != 0: ValueSlider {
+                                label: "SR strength";
+                                value: root.sr-strength;
+                                minimum: 0; maximum: 100; neutral: 100;
+                                step: 5; fine-step: 1; unit: "%";
+                                edited(v) => { root.sr-strength-edited(v); }
+                            }
+                            if root.backend-index == 3: ValueSlider {
+                                label: "Creativity";
+                                value: root.creativity;
+                                minimum: 0; maximum: 8; neutral: 3;
+                                step: 1; fine-step: 1;
+                                edited(v) => { root.creativity-edited(v); }
+                            }
+                            if root.backend-index == 3: ValueSlider {
+                                label: "Guard";
+                                value: root.kandinsky-guard;
+                                minimum: 0; maximum: 16; neutral: 6;
+                                step: 0.5; fine-step: 0.1; decimals: 1; unit: " px";
+                                edited(v) => { root.kandinsky-guard-edited(v); }
+                            }
+                            if root.backend-index == 2: CheckRow {
+                                text: "Guard: backend default (scale-dependent)";
+                                checked: root.seedvr2-guard-auto;
+                                toggled(v) => { root.seedvr2-guard-auto-toggled(v); }
+                            }
+                            if root.backend-index == 2 && !root.seedvr2-guard-auto: ValueSlider {
+                                label: "Guard";
+                                value: root.seedvr2-guard;
+                                minimum: 0; maximum: 16; neutral: 3;
+                                step: 0.5; fine-step: 0.1; decimals: 1; unit: " px";
+                                edited(v) => { root.seedvr2-guard-edited(v); }
+                            }
+                            if root.backend-index != 0: CheckRow {
+                                text: "Adaptive blend";
+                                checked: root.adaptive;
+                                toggled(v) => { root.adaptive-toggled(v); }
+                            }
+                            if root.backend-note != "": Text {
+                                text: root.backend-note;
+                                color: Theme.ink-3;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 26px;
+                                HorizontalLayout {
+                                    Text {
+                                        text: (root.advanced-open ? "▾ " : "▸ ") + "Advanced";
+                                        color: Theme.ink-2;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                TouchArea { clicked => { root.advanced-open = !root.advanced-open; } }
+                            }
+                            if root.advanced-open: HorizontalLayout {
+                                spacing: 5px;
+                                Text { text: "JPEG repair"; width: 92px; color: Theme.ink-2; font-size: 12.5px; vertical-alignment: center; }
+                                for j[i] in ["Auto", "Off", "Always"]: OptionChip {
+                                    text: j;
+                                    active: i == root.jpeg-repair;
+                                    enabled: root.ai-available;
+                                    clicked => { root.jpeg-repair-chosen(i); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.advanced-open: CheckRow {
+                                text: "Automatic tone (white balance, local contrast)";
+                                checked: root.auto-tone;
+                                enabled: root.ai-available;
+                                toggled(v) => { root.auto-tone-toggled(v); }
+                            }
+                            if root.advanced-open: CheckRow {
+                                text: "Restore faces";
+                                checked: root.faces;
+                                enabled: root.ai-available;
+                                toggled(v) => { root.faces-toggled(v); }
+                            }
+
+                            Rectangle { height: 6px; }
+                            DialogButton {
+                                text: "Apply to remaining…";
+                                enabled: root.remaining-count > 0;
+                                clicked => { root.apply-confirm-open = true; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Footer ────────────────────────────────────────────
+            Rectangle {
+                height: 60px;
+                background: Theme.surface;
+                Rectangle { y: 0; height: 1px; background: Theme.border; }
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 18px;
+                    padding-top: 13px; padding-bottom: 13px;
+                    spacing: 10px;
+                    DialogButton { text: "Back"; enabled: root.can-back; clicked => { root.back(); } }
+                    DialogButton { text: "Skip"; enabled: root.can-skip; clicked => { root.skip(); } }
+                    DialogButton { text: "Reset"; clicked => { root.reset-photo(); } }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        padding-left: 10px;
+                        Text {
+                            text: root.output-label;
+                            color: Theme.ink;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        if root.status-text != "": Text {
+                            text: root.status-text;
+                            color: root.status-error ? Theme.rejected : Theme.ink-3;
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+                    }
+                    DialogButton { text: "Save & close"; clicked => { root.save-close(); } }
+                    DialogButton {
+                        text: root.primary-label;
+                        primary: true;
+                        enabled: root.primary-enabled;
+                        clicked => { root.primary(); }
+                    }
+                }
+            }
+        }
+
+        // ── Apply-to-remaining confirmation ───────────────────────
+        if root.apply-confirm-open: Rectangle {
+            background: #00000060;
+            TouchArea { clicked => { root.apply-confirm-open = false; } }
+            Rectangle {
+                width: 380px;
+                height: 170px;
+                background: Theme.surface;
+                border-radius: Theme.radius-card;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #00000040;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+                    Text { text: "Apply settings to remaining photos?"; color: Theme.ink; font-size: 15px; font-weight: 700; }
+                    Text {
+                        text: "Colour, enhancement and size go to " + root.remaining-count
+                            + (root.remaining-count == 1 ? " photo" : " photos")
+                            + " not yet reviewed or submitted. Crop and rotation stay as they are.";
+                        color: Theme.ink-2; font-size: 12.5px; wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; }
+                        DialogButton { text: "Cancel"; clicked => { root.apply-confirm-open = false; } }
+                        DialogButton {
+                            text: "Apply";
+                            primary: true;
+                            clicked => {
+                                root.apply-confirm-open = false;
+                                root.apply-to-remaining();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Queue panel ───────────────────────────────────────────
+        if root.queue-open: Rectangle {
+            x: parent.width - 360px;
+            y: 56px;
+            width: 340px;
+            height: 150px;
+            background: Theme.surface;
+            border-radius: Theme.radius-card;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000030;
+            TouchArea {}
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                SectionCaption { text: "EXPORT QUEUE"; }
+                Text {
+                    text: root.queue-label == "" ? "Nothing queued." : root.queue-label + (root.queue-paused ? " · paused" : "");
+                    color: Theme.ink; font-size: 13px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    IconButton { text: root.queue-paused ? "Resume" : "Pause"; clicked => { root.queue-pause-toggled(); } }
+                    IconButton { text: "Retry failed"; enabled: root.queue-has-failed; clicked => { root.queue-retry-failed(); } }
+                    IconButton { text: "Cancel pending"; clicked => { root.queue-cancel-pending(); } }
+                }
+                HorizontalLayout {
+                    IconButton { text: "Open folder"; clicked => { root.queue-open-folder(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+}

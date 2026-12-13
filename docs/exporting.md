@@ -1,0 +1,192 @@
+# Exporting a collection
+
+Maple can export a collection as new image files: cropped, straightened,
+colour-adjusted and, if you want, restored and upscaled by local AI models.
+Exporting never changes your originals or your library. Every export is a new
+file in a folder you choose.
+
+## Starting an export
+
+1. Open a collection from **Collections**.
+2. Click **Export collection…** in the library header.
+3. Choose **what to export**. The choices are:
+   - **Whole collection**: every photo in the collection. Stacks are expanded, so each burst frame counts.
+   - **Visible photos**: only appears while **Hide Remote** is on.
+   - **Selected photos**: only appears while you have photos selected.
+4. Choose a **mode**:
+   - **Interactive** opens each photo in the review window, where you frame and
+     adjust it before it is exported.
+   - **Automatic** exports every photo with the same settings and no framing.
+5. Choose the **destination** folder. It cannot be inside your library folder,
+   because Maple would then import its own exports.
+6. Set the **file name** pattern. You can use these placeholders:
+
+   | Placeholder | Becomes |
+   |---|---|
+   | `{name}` | the original file name without its extension |
+   | `{collection}` | the collection's name |
+   | `{index}` | the photo's position in the export |
+   | `{date}` | the photo's capture date |
+
+   If a name is already taken, Maple adds `-2`, `-3` and so on. It never
+   overwrites an existing file.
+7. Choose the format and metadata, and optionally an enhancement (see below).
+
+The **Checks** box lists anything that will be left out or that stops the
+export. Examples: a missing original, a RAW-only photo, a photo held on another
+device, or a destination you cannot write to. A photo that cannot be exported
+is left out without stopping the rest.
+
+## The review window
+
+The window shows one photo at a time. On the left is the photo with a toolbar
+above it, with the filmstrip underneath. The settings are on the right.
+
+The preview is an **editing preview**. It shows framing and colour adjustments
+exactly, but it never runs an AI model. Enhancement runs only after you export
+the photo.
+
+### Framing
+
+- **↶ 90° / ↷ 90°** turn the photo. **⇆ / ⇅** mirror it.
+- **Straighten** tilts the photo by up to 15° either way. Positive values turn
+  it clockwise. You can drag the slider, type a value, or click the slider and
+  use the arrow keys (0.1° per press, or 0.01° with Shift).
+- **Straighten by line** lets you draw a line along a horizon or a door frame.
+  Maple shows the angle that would level the line, and you choose **Apply** or
+  **Cancel**.
+- **Auto-crop rotated corners** (on by default) enlarges the crop just enough
+  that a tilted photo shows no empty corners. If you turn it off, Maple shows
+  the empty areas, and you cannot export until the crop is back inside the
+  photo.
+- **Crop**: drag a corner or edge to resize the crop, or drag inside it to
+  move it.
+- **Aspect ratio**: choose **Free**, **1:1**, **4:5**, **3:2**, **Original**
+  or **Custom**. A ratio follows the shape of your current crop, so 4:5 on a
+  landscape crop starts as 5:4. **⇄ Swap** switches between portrait and
+  landscape.
+- **Fit** shows the whole photo. **100%** shows one image pixel per screen
+  pixel; drag to pan.
+- **Hold for original** shows the photo without colour adjustments, in the
+  same framing, for as long as you hold the button.
+
+### Adjustments
+
+The sliders are **Temperature**, **Brightness**, **Contrast**, **Saturation**,
+**Shadows** and **Highlights**. Each one has a ↺ button that resets it alone,
+and double-clicking a slider also resets it. When every slider is at its
+neutral value, the colours are not changed at all.
+
+### Enhancement
+
+| Control | What it does |
+|---|---|
+| **Denoise** | removes sensor noise (SCUNet). 0 turns it off |
+| **Model** | **Off**, **Real-ESRGAN**, **SeedVR2** or **Kandinsky** super-resolution |
+| **Scale**, **Longest edge** | output size, relative to the crop; the longest edge caps it |
+| **SR strength** | blends the upscaled result with a plain resize (0–100%) |
+| **Creativity** (Kandinsky) | how much new detail the model may invent (0–8, default 3) |
+| **Guard** (Kandinsky, SeedVR2) | keeps the original's broad shapes and colours and takes only fine detail from the model, in output pixels. 0 turns the guard off |
+| **Adaptive** | varies denoising and upscaling according to how much detail each area has |
+| **Advanced** | JPEG repair (Auto repairs JPEG sources only), automatic tone, face restoration |
+
+Kandinsky and SeedVR2 are *generative*: they invent plausible detail, and they
+still run at 1×. Use them for holiday photos, not for reading a number plate.
+Each model keeps its own settings, so switching models and back loses nothing.
+
+**Apply to remaining…** copies this photo's colour, enhancement and size
+settings to every photo you have not reviewed or exported yet. It never copies
+framing, and it never changes exports that are already queued.
+
+### Moving through the photos
+
+| Action | Button | Key |
+|---|---|---|
+| Export this photo and open the next | **Export & Next →** | |
+| Next without exporting | **Skip** | Page Down |
+| Previous photo | **Back** | Page Up |
+| Undo this photo's edits | **Reset** | |
+| Save drafts and close | **Save & close** | Esc |
+
+A photo that is already queued offers **Replace queued export**, which replaces
+the queued export with your new settings. A photo that is already exporting or
+exported offers **Export new version**, which keeps the earlier file and adds
+another one.
+
+## The queue
+
+Photos are exported one at a time, in the background. Each filmstrip thumbnail
+carries a badge: queued, running, saved, failed, skipped or edited. The queue
+panel can **Pause** and **Resume** the queue, **Retry failed** exports,
+**Cancel pending** exports and **Open folder**. The header always shows what
+the queue is doing, as in "4 saved · 1 running · 1 queued". Click it to reopen
+the window.
+
+- **Closing the window** does not stop exports. They carry on while Maple is
+  open.
+- **Quitting or a crash** loses nothing. Drafts and the queue are saved under
+  Maple's settings folder (`exports/`). On the next start, Maple checks any
+  export that was running:
+  - if its file was finished, it is marked saved;
+  - otherwise it is marked failed, and **Retry failed** runs it again.
+
+  Half-written files never appear under their final name. Maple writes to a
+  hidden temporary file first and removes leftovers on start.
+- **A failed export** stops only that photo. Its badge and the queue panel
+  give the reason, for example a missing source, a full disk or a model that
+  stopped.
+
+## Formats and metadata
+
+| Format | Colour depth | Transparency | Colour profile | Camera metadata (EXIF) |
+|---|---|---|---|---|
+| JPEG | 8-bit | flattened onto white | kept | kept |
+| PNG | 8-bit, or 16-bit when the source has more than 8 bits | kept | kept | kept |
+| WebP (lossy) | 8-bit | kept | kept | kept |
+| TIFF | 16-bit | kept | kept | **not written** |
+
+- **Quality** applies to JPEG and WebP.
+- **Orientation** is applied to the pixels, so the file always says "upright",
+  and the stored pixel dimensions match the new size.
+- **Remove location (GPS)** is on by default.
+- **Keep camera metadata** keeps the date, camera and exposure details.
+- If you need EXIF in a lossless file, choose PNG, because TIFF exports carry no
+  EXIF.
+
+These photos cannot be exported:
+
+- **RAW-only photos.** Maple cannot decode RAW files for export, so it uses the
+  JPEG of a RAW + JPEG pair.
+- **Photos held on another device**, unless a sync relay to that device is
+  connected. The original is then fetched into memory only.
+
+## Installing the enhancement models
+
+Plain exports need nothing extra. Enhancement uses the Python tools in
+`scripts/enhance`, and a CUDA GPU is strongly recommended.
+
+```sh
+cd scripts/enhance
+uv sync --locked --extra all --extra kandinsky   # Python environment (.venv)
+./setup_seedvr2.sh                               # only if you want SeedVR2
+```
+
+- **Small models** download automatically into `scripts/enhance/models` the
+  first time they are needed. This covers SCUNet, FBCNN, Real-ESRGAN, GFPGAN
+  and CodeFormer.
+- **Kandinsky ImageSR 2.0** is about 8 GB. The **Checks** box says when an
+  export will download it.
+- **SeedVR2** needs its own folder, created by `setup_seedvr2.sh`. If it is
+  missing, the Checks box says so and the export cannot start.
+
+Maple looks for the tools in this order:
+
+1. the folder named by the environment variable `MAPLE_ENHANCE_DIR`;
+2. the `scripts/enhance` folder of the source checkout Maple was built from;
+3. an `enhance` folder next to the Maple program.
+
+Maple starts one enhancement process when the first photo needs it, and keeps
+it running so that the models load only once. If the process stops, the photo
+it was working on fails, the next photo starts a fresh process, and **Retry
+failed** finishes the failed one. Its output goes to `exports/enhance-worker.log`
+in Maple's settings folder. Check that log first when an enhanced export fails.

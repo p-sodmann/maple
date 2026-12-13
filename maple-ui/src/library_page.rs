@@ -103,6 +103,7 @@ pub fn wire_navigation(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(SharedString::new());
                 win.set_library_active_collection_id(-1);
+                win.set_library_collection_view_id(-1);
             }
         }
     });
@@ -120,6 +121,7 @@ pub fn wire_navigation(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(SharedString::new());
                 win.set_library_active_collection_id(-1);
+                win.set_library_collection_view_id(-1);
             }
         }
     });
@@ -139,6 +141,7 @@ pub fn wire_navigation(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(SharedString::new());
                 win.set_library_active_collection_id(-1);
+                win.set_library_collection_view_id(-1);
             }
             let timer = Timer::default();
             timer.start(

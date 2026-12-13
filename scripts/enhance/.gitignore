@@ -1,0 +1,5 @@
+.venv/
+models/
+enhanced/
+ComfyUI-SeedVR2_VideoUpscaler/
+__pycache__/

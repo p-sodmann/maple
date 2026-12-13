@@ -11,6 +11,7 @@ members = [
     "maple-db",
     "maple-sync",
     "maple-device",
+    "maple-export",
 ]
 
 [workspace.package]

@@ -9,6 +9,7 @@ maple-import = { path = "../maple-import" }
 maple-db = { path = "../maple-db", default-features = false }
 maple-sync = { path = "../maple-sync", default-features = false }
 maple-device = { path = "../maple-device" }
+maple-export = { path = "../maple-export" }
 slint = { workspace = true }
 rfd = { workspace = true }
 open = { workspace = true }

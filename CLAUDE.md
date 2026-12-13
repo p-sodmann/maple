@@ -151,6 +151,7 @@ single binary; the backend is fixed at compile time.
 | `maple-import` | Recursive image scanner, BLAKE3 hasher, file copier, raw file support |
 | `maple-db` | SQLite library database, background scanner, EXIF, AI tagging, face detection |
 | `maple-sync` | Sync *transport*: pairing handshake, `sync_trust.json`, request signing |
+| `maple-export` | Collection export: session/draft/job records, queue, geometry, adjustments, encoding, enhancement-worker bridge (no Slint, no DB) |
 | `maple-embed`, `maple-cluster`, `maple-tournament` | Future stubs (not yet implemented) |
 
 ## Architecture
@@ -831,6 +832,36 @@ single binary; the backend is fixed at compile time.
   catalog's EXIF date), not path order. Path order is shooting order on a camera card,
   but iPhone numbers are not: iCloud syncs, screenshots and the wrap at 9999 put
   `IMG_0942` beside `IMG_7631`. Session detection only compares neighbours.
+- **Collection export** (`maple-export`, `maple-ui/src/export/`, user guide
+  `docs/exporting.md`): a *session* freezes the collection's members (stacks
+  expanded, grid order, `Database::collection_export_members`) and holds one
+  *draft* of edits per photo; submitting copies the draft into an immutable
+  *job* with its destination reserved, so editing on never reaches queued
+  work. Four rules worth keeping. **One geometry, two renderers**: the preview
+  (`render_view`, bilinear, RGB8) and the export (`warp_crop`, Catmull-Rom,
+  f32) both draw from `geometry::inverse_map`, and the crop is stored as
+  fractions of the *frame* (oriented image after quarter turns and flips),
+  so it survives resizing, zooming and reopening; auto-crop is *derived*
+  (`effective_crop`) each time, never written back, which is why straightening
+  back and forth loses nothing. A fixed `Aspect::Ratio` is **literal** — the
+  chip orients it to the drawn crop once (`oriented_to`), **Swap** flips it,
+  and a quarter turn swaps it — because a ratio that silently followed the
+  crop made a portrait 4:5 from a landscape photo impossible. **Each step has
+  one owner**: Maple decodes, frames, applies manual adjustments, resizes
+  alpha and encodes; `scripts/enhance/maple_worker.py` runs only restoration
+  and SR, through the same `enhance.py` functions (`restore`,
+  `upscale_stage`) its CLI uses. The worker is persistent (models load once,
+  released on a backend switch or before SeedVR2), lives on the dispatcher's
+  thread so no preview can start it, speaks versioned JSON lines with images
+  as `.npy` in `exports/work/`, and has fd 1 re-pointed at stderr so library
+  and SeedVR2 output cannot corrupt the protocol. **Nothing is published until
+  a job has fully succeeded** (`export::publish`: hidden temp file, then
+  `hard_link` with no overwrite), so a crash or a killed worker leaves no
+  partial file, `JobQueue::reconcile` marks an interrupted job saved only if
+  its file exists, and a retry reuses the reserved name. **State is JSON in
+  `config_dir()/exports/`**, not `settings.toml` (non-atomic, eats comments).
+  The GPU acceptance test is `#[ignore]`d:
+  `cargo test -p maple-ui --lib -- --ignored mixed_batch --nocapture`.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database

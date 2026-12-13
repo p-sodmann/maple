@@ -53,6 +53,7 @@ pub use semantic::{spawn_sentence_embedder, split_sentences, SemanticEncoder, Se
 
 use path_slash::{PathBufExt as _, PathExt as _};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -974,6 +975,68 @@ impl Database {
         Ok(Some(n.max(0) as usize))
     }
 
+    /// Every present member of collection `collection_id`, in the order the
+    /// Library grid shows the collection, with collapsed stacks **expanded**.
+    ///
+    /// This is what a collection export snapshots, and it differs from
+    /// [`Database::search_images`] in the two ways that matter for one:
+    /// there is no page limit (the gallery preview stops at 12, the grid
+    /// at 500), and a stack is not collapsed to its cover — a photo the user
+    /// put in a collection is exported even when a burst hides it behind
+    /// another frame. The grid also hides a member whose stack's cover is
+    /// *not* in the collection; that member is listed here too.
+    ///
+    /// Order: rows sort by `order`, exactly as the grid does, and then every
+    /// stack is pulled together at the position the grid draws it — its
+    /// cover's, when the cover is a member, otherwise its first member's —
+    /// cover first and the rest by that same order. So an export walks the
+    /// collection the way the user sees it, and a burst stays contiguous.
+    ///
+    /// `local_only` mirrors "Hide Remote" (rows whose bytes are on another
+    /// device are left out); `status = 'missing'` rows are never listed.
+    pub fn collection_export_members(
+        &self,
+        collection_id: i64,
+        order: SearchOrder,
+        local_only: bool,
+    ) -> anyhow::Result<Vec<LibraryImage>> {
+        let filters = Filters {
+            collection_id: Some(collection_id),
+            person_id: None,
+            local_only,
+        };
+        let (extra, params) = filter_clauses(&filters);
+        let order_by = crate::query::order_by_sql(order);
+        let sql = format!(
+            "SELECT {IMAGE_COLUMNS} FROM images i
+             WHERE i.status = 'present'{extra} {order_by}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows: Vec<LibraryImage> = stmt
+            .query_map(rusqlite::params_from_iter(params), row_to_library_image)?
+            .collect::<Result<_, _>>()?;
+
+        // Stack covers — explicit, or the lowest present id as the grid's
+        // predicate falls back to.
+        let mut covers: HashMap<i64, i64> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.id, COALESCE(s.cover_image_id,
+                          (SELECT MIN(m.id) FROM images m
+                           WHERE m.stack_id = s.id AND m.status = 'present'))
+                 FROM stacks s",
+            )?;
+            let it = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+            for row in it {
+                let (sid, cover) = row?;
+                if let Some(cover) = cover {
+                    covers.insert(sid, cover);
+                }
+            }
+        }
+        Ok(group_stacks(rows, &covers))
+    }
+
     /// Return all present images in `order`.
     fn search_images_all(
         &self,
@@ -1719,6 +1782,47 @@ fn text_from_where(
 }
 
 // ── Row-mapping helper ───────────────────────────────────────────
+
+/// Pull every stack in `rows` together at the position the grid draws it.
+///
+/// `rows` arrive in display order with stacks scattered by their own sort
+/// keys. A stack is placed where its cover sits when the cover is among
+/// `rows`, otherwise where its first member sits; inside the group the cover
+/// leads and the rest keep their relative order. Unstacked rows do not move.
+fn group_stacks(rows: Vec<LibraryImage>, covers: &HashMap<i64, i64>) -> Vec<LibraryImage> {
+    let present: std::collections::HashSet<i64> = rows.iter().map(|r| r.id).collect();
+    // Anchor id per stack: the row whose position the whole stack takes.
+    let mut anchor: HashMap<i64, i64> = HashMap::new();
+    for r in &rows {
+        if let Some(sid) = r.stack_id {
+            let cover = covers.get(&sid).copied().filter(|c| present.contains(c));
+            anchor.entry(sid).or_insert_with(|| cover.unwrap_or(r.id));
+        }
+    }
+    let mut groups: HashMap<i64, Vec<LibraryImage>> = HashMap::new();
+    let mut order: Vec<Result<LibraryImage, i64>> = Vec::with_capacity(rows.len());
+    for r in rows {
+        match r.stack_id {
+            None => order.push(Ok(r)),
+            Some(sid) => {
+                if anchor.get(&sid) == Some(&r.id) {
+                    order.push(Err(sid));
+                    groups.entry(sid).or_default().insert(0, r);
+                } else {
+                    groups.entry(sid).or_default().push(r);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for slot in order {
+        match slot {
+            Ok(r) => out.push(r),
+            Err(sid) => out.extend(groups.remove(&sid).unwrap_or_default()),
+        }
+    }
+    out
+}
 
 fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryImage> {
     let status_str: String = row.get(3)?;
@@ -2600,6 +2704,93 @@ mod tests {
             paged.extend(page_ids(&db, &q, 2, 3));
             assert_eq!(paged, all, "{order:?} filtered pages must tile the listing");
         }
+    }
+
+    #[test]
+    fn export_members_expand_stacks_and_ignore_the_page_limit() {
+        let (_dir, db) = tmp_db();
+        // 20 photos, newest taken first: burst_000 is the newest.
+        let ids = insert_burst(&db, 20);
+        let coll = db.create_collection("Walk", "#123456", None).unwrap();
+        for id in &ids {
+            db.add_image_to_collection(coll, *id).unwrap();
+        }
+        // A stack of three in the middle, cover set to its *last* member.
+        let stack = db.create_stack().unwrap();
+        for id in &ids[5..8] {
+            db.set_image_stack(*id, Some(stack)).unwrap();
+        }
+        db.set_stack_cover(stack, ids[7]).unwrap();
+        // Not a member: must never be exported.
+        insert_burst_extra(&db, "/photos/outside.jpg", 99);
+
+        let q = SearchQuery::default().with_collection(coll);
+        // The grid collapses the stack…
+        assert_eq!(db.search_images(&q).unwrap().len(), 18);
+        // …and the gallery preview stops at 12; the export sees all 20.
+        let got: Vec<i64> = db
+            .collection_export_members(coll, SearchOrder::TakenDesc, false)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(got.len(), 20);
+        // The stack sits where the grid draws its cover, cover first.
+        let grid: Vec<i64> = db
+            .search_images(&q.clone().with_order(SearchOrder::TakenDesc))
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        let cover_pos = grid.iter().position(|&i| i == ids[7]).unwrap();
+        assert_eq!(&got[..cover_pos], &grid[..cover_pos]);
+        assert_eq!(&got[cover_pos..cover_pos + 3], &[ids[7], ids[5], ids[6]]);
+        assert_eq!(&got[cover_pos + 3..], &grid[cover_pos + 1..]);
+    }
+
+    #[test]
+    fn export_members_of_an_empty_collection_are_empty() {
+        let (_dir, db) = tmp_db();
+        insert_burst(&db, 3);
+        let coll = db.create_collection("Empty", "#123456", None).unwrap();
+        assert!(db
+            .collection_export_members(coll, SearchOrder::AddedDesc, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn export_members_list_a_member_whose_cover_is_outside_the_collection() {
+        let (_dir, db) = tmp_db();
+        let ids = insert_burst(&db, 2);
+        let coll = db.create_collection("Half", "#123456", None).unwrap();
+        db.add_image_to_collection(coll, ids[1]).unwrap();
+        let stack = db.create_stack().unwrap();
+        for id in &ids {
+            db.set_image_stack(*id, Some(stack)).unwrap();
+        }
+        db.set_stack_cover(stack, ids[0]).unwrap();
+        let q = SearchQuery::default().with_collection(coll);
+        assert!(db.search_images(&q).unwrap().is_empty(), "grid hides it");
+        let got = db
+            .collection_export_members(coll, SearchOrder::AddedDesc, false)
+            .unwrap();
+        assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[1]]);
+    }
+
+    #[test]
+    fn export_members_honour_local_only() {
+        let (_dir, db) = library_with_a_remote_photo();
+        let coll = db.create_collection("Mixed", "#123456", None).unwrap();
+        for r in db.search_images(&SearchQuery::default()).unwrap() {
+            db.add_image_to_collection(coll, r.id).unwrap();
+        }
+        assert_eq!(db.collection_export_members(coll, SearchOrder::AddedDesc, false).unwrap().len(), 2);
+        assert_eq!(db.collection_export_members(coll, SearchOrder::AddedDesc, true).unwrap().len(), 1);
+    }
+
+    fn insert_burst_extra(db: &Database, path: &str, seed: u8) {
+        db.insert_image(&PathBuf::from(path), &fake_hash(seed), 1024).unwrap();
     }
 
     #[test]

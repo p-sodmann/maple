@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2× super-resolution comparison</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;max-width:1100px;padding:24px;color:#eff4fa;background:#13171b;font:16px/1.5 system-ui}
+h1{font-size:clamp(23px,4vw,36px);letter-spacing:-.04em;margin:4px 0}p{color:#bdc9d5;max-width:84ch}
+nav{display:flex;flex-wrap:wrap;gap:12px}label{flex:1;min-width:150px;color:#ccd8df}
+select{display:block;width:100%;margin-top:5px;font:inherit;border:1px solid #546270;border-radius:6px;padding:8px;color:white;background:#20282f}
+figure{margin:20px auto 10px;position:relative;max-width:768px;aspect-ratio:1;--split:50%;background:#272c32}
+img{position:absolute;width:100%;height:100%;object-fit:contain}
+#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+figure::after{content:'';position:absolute;left:var(--split);background:white;top:0;bottom:0;width:2px;pointer-events:none}
+input{display:block;width:100%;max-width:768px;margin:auto;accent-color:#a6e2cb}
+figure input{position:absolute;inset:0;opacity:0;height:100%;cursor:ew-resize}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:right;border-bottom:1px solid #37434a;padding:8px}
+th:first-child,td:first-child{text-align:left}section{overflow-x:auto}a,b{color:#a6e2cb}h2{font-size:20px;margin-top:30px}
+</style>
+<h1>2× super-resolution comparison</h1>
+<p>Choose a scene and drag the divider. Noise is the standard deviation added after downsampling, in 8-bit levels. The original photograph may already contain noise.</p>
+<nav>
+<label>Scene<select id="scene"></select></label><label>Noise<select id="noise"></select></label>
+<label>Left<select id="a"></select></label><label>Right<select id="b"></select></label>
+</nav>
+<figure><img id="right" alt="Right selection"><img id="left" alt="Left selection"><input type="range" aria-label="Drag to compare"></figure>
+<input type="range" aria-label="Comparison divider">
+<h2>Mean PSNR and elapsed time</h2>
+<p>Higher PSNR means pixels are closer to the reference. It does not measure visual preference. Each region and noise level has equal weight within its group.</p>
+<section><table id="summary"></table></section>
+<p>Each backend uses the same SCUNet restoration at 0.8, full SR strength, no tone correction, no adaptive blending and no frequency guard. Timings include model loading, restoration and file I/O. SeedVR2 launches once per input.</p>
+<h2>All measurements</h2>
+<a href="scores.csv">Download CSV</a>
+<section><table id="scores"></table></section>
+<script>
+const data=__DATA__;
+const get=id=>document.getElementById(id);
+const labels={realesrgan:'Real-ESRGAN',seedvr2:'SeedVR2',kandinsky:'Kandinsky 2.0',reference:'Reference',inputs:'Input'};
+const models=Object.keys(data.times);
+for(const key of data.scenes)get('scene').add(new Option(key.replace(/^\d+_/,''),key));
+for(const level of data.noise)get('noise').add(new Option(level,level));
+get('noise').value='6';
+for(const side of ['a','b'])for(const key of [...models,'reference','inputs'])get(side).add(new Option(labels[key],key));
+get('b').value=models.at(-1);
+function render(){
+ for(const [id,side] of [['left','a'],['right','b']]){
+  const key=get(side).value,scene=encodeURIComponent(get('scene').value);
+  const base=(models.includes(key)?'':data.dataset)+key+'/'+scene;
+  get(id).src=base+(key==='reference'?'':'_noise'+get('noise').value)+'.png';
+ }
+}
+for(const select of document.querySelectorAll('select'))select.onchange=render;
+for(const slider of document.querySelectorAll('input'))slider.oninput=()=>{
+ document.querySelector('figure').style.setProperty('--split',slider.value+'%');
+ for(const el of document.querySelectorAll('input'))el.value=slider.value;
+};
+function row(id,values,header=false){
+ const tr=get(id).insertRow();
+ for(const value of values){const td=document.createElement(header?'th':'td');td.textContent=value;tr.append(td)}
+}
+row('summary',['Backend','Photo crops (dB)','Chart (dB)','Seconds / batch'],true);
+row('scores',['Region','Noise',...models.map(k=>labels[k])],true);
+const chart=r=>['flat','texture','edges','blur'].includes(r[0]);
+for(const [i,key] of models.entries()){
+ const mean=rows=>rows.length?(rows.reduce((s,r)=>s+Number(r[i+2]),0)/rows.length).toFixed(2):'—';
+ row('summary',[labels[key],mean(data.rows.filter(r=>!chart(r))),mean(data.rows.filter(chart)),data.times[key].toFixed(1)]);
+}
+for(const r of data.rows)row('scores',r);
+render();
+</script></html>

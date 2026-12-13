@@ -3402,6 +3402,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "maple-export"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "image",
+ "kamadak-exif",
+ "maple-import",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "webp",
+]
+
+[[package]]
 name = "maple-import"
 version = "0.1.0"
 dependencies = [
@@ -3475,6 +3491,7 @@ dependencies = [
  "kamadak-exif",
  "maple-db",
  "maple-device",
+ "maple-export",
  "maple-import",
  "maple-state",
  "maple-sync",

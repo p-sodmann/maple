@@ -1,0 +1,23 @@
+[package]
+name = "maple-export"
+version.workspace = true
+edition.workspace = true
+
+# Collection export: session snapshot, per-photo drafts, immutable jobs,
+# output naming, geometry/adjustments and rendering. Deliberately free of
+# Slint and of `maple-db` — the UI converts library rows into `SourceRef`s,
+# so everything here is testable without a window or a database.
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+image = { workspace = true }
+maple-import = { path = "../maple-import" }
+blake3 = { workspace = true }
+kamadak-exif = { workspace = true }
+webp = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

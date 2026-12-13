@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kandinsky ImageSR 2.0 · 2× tuning</title>
+<style>
+*{box-sizing:border-box}body{max-width:1160px;margin:auto;padding:28px 20px 60px;background:#14181b;color:#f1f3ef;font:15px/1.5 system-ui}
+h1{font-size:clamp(23px,3vw,34px);letter-spacing:-.04em;margin:4px 0 8px}h2{font-size:19px;margin:12px 0}p{color:#c3ccd2;max-width:85ch}
+main{display:grid;grid-template-columns:1fr 1fr;gap:28px}nav{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+select,button{background:#242d32;color:inherit;border:1px solid #536169;border-radius:6px;padding:8px;font:inherit;cursor:pointer}
+label{color:#c3ccd2;flex:1;min-width:120px}select{color:white;display:block;margin-top:3px;width:100%}
+figure{margin:0;position:relative;background:#272c32;aspect-ratio:1;--split:50%}img{position:absolute;width:100%;height:100%;object-fit:contain}
+#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+figure::after{content:'';position:absolute;left:var(--split);background:white;top:0;bottom:0;width:2px;pointer-events:none}
+input{display:block;width:100%;margin:12px auto;accent-color:#a6e2cb}
+figure input{position:absolute;inset:0;opacity:0;height:100%;cursor:ew-resize;margin:0}
+table{width:100%;border-spacing:4px;table-layout:fixed;font-variant-numeric:tabular-nums}th,td{text-align:center;padding:0}
+td button{width:100%;border:none;padding:10px 0;color:#fff;font-size:clamp(12px,1.4vw,16px)}td button.active{outline:2px solid #fff;outline-offset:-2px}
+a,strong{color:#a6e2cb}small{color:#bac5cd}#current{min-height:44px}
+@media(max-width:910px){main{grid-template-columns:1fr;gap:6px}body{max-width:660px;padding:14px}}
+</style>
+<h1>Kandinsky ImageSR 2.0 · 2× tuning</h1>
+<p>Choose a score to change the right-hand preview. Drag the divider to compare. The left side starts at the CLI default, creativity 3 with a 6 px guard.</p>
+<main>
+<section id="viewer">
+<h2>Native photo detail</h2>
+<nav><label>Scene<select id="scene"></select></label><label>Left side<select id="compare"><option value="3_6">Default · 3 / 6 px</option><option value="4_3">Previous · 4 / 3 px</option><option value="source">Source · Lanczos</option><option value="baseline">Real-ESRGAN</option></select></label></nav>
+<figure><img id="right" alt="Selected settings"><img id="left" alt="Comparison"><input type="range" aria-label="Drag to compare"></figure>
+<input type="range" aria-label="Comparison divider">
+<strong id="selection"></strong><p><code id="flags"></code></p>
+<p>Previews use the original crops at native input scale with tone correction. The scores use downsampled inputs, controlled noise and no tone adjustment. Both use SCUNet at 0.8, full SR strength and no adaptive blending.</p>
+</section>
+<section>
+<h2>Reference fidelity</h2>
+<nav><label>Dataset<select id="group"><option value="photos">Photo crops</option><option value="chart">Test chart</option><option value="all">All regions</option></select></label>
+<label>Noise<select id="noise"><option value="all">All levels</option><option>0</option><option>6</option><option>18</option></select></label>
+<label>Score<select id="metric"><option value="4">PSNR (dB)</option><option value="5">SSIM</option></select></label></nav>
+<small>Rows show creativity. Columns show guard sigma in output pixels.</small>
+<table><thead><tr><th>Level</th><th>Off</th><th>1.5</th><th>3</th><th>6</th><th>12</th></tr></thead><tbody id="grid"></tbody></table>
+<p id="current"></p>
+<p>Brighter green means closer to the reference. PSNR measures pixel similarity, SSIM compares local luminance structure. Neither establishes that generated detail is genuine. Noise is the added standard deviation in 8-bit levels.</p>
+<a href="scores.csv">All measurements (CSV)</a>
+</section></main>
+<script>
+const data=__DATA__, el=id=>document.getElementById(id);
+const isChart=s=>['flat','texture','edges','blur'].includes(s);
+const title=s=>s.replace(/^\d+_/,'').replaceAll('_',' ');
+let choice='0_3';
+for(const scene of data.scenes)el('scene').add(new Option(title(scene),scene));
+if(!data.scenes.length){el('viewer').hidden=true;el('group').value='chart';el('group').options[0].disabled=true}
+for(const label of new Set(data.rows.map(row=>row[0])))el('group').add(new Option(title(label),label));
+function render(){
+ if(!data.scenes.length)return;
+ const path='previews/'+encodeURIComponent(el('scene').value)+'/';
+ el('left').src=path+el('compare').value+'.png';
+ el('right').src=path+choice+'.png';
+ const [c,g]=choice.split('_');
+ el('flags').textContent='--backend kandinsky --scale 2 --kandinsky-creativity '+c+' --guard '+g;
+ el('selection').textContent='Right · creativity '+c+' · guard '+(g==='0'?'off':g+' px');
+}
+function update(){
+ const group=el('group').value,noise=el('noise').value,metric=Number(el('metric').value);
+ const rows=data.rows.filter(([s,n])=>(group==='all'||group===s||(group==='chart'&&isChart(s))||(group==='photos'&&!isChart(s)))&&(noise==='all'||n===noise));
+ const scores={};
+ for(const r of rows){const key=r[2]+'_'+r[3];(scores[key]??=[]).push(Number(r[metric]))}
+ const means=Object.fromEntries(Object.entries(scores).map(([k,v])=>[k,v.reduce((s,n)=>s+n,0)/v.length]));
+ const best=Object.keys(means).sort((a,b)=>means[b]-means[a])[0];
+ const hi=means[best],lo=Math.min(...Object.values(means)),digits=metric===4?2:4;
+ el('grid').replaceChildren();
+ for(let c=0;c<9;c++){
+  const tr=el('grid').insertRow();tr.insertCell().textContent=c;
+  for(const g of data.guards){
+   const key=c+'_'+g,btn=document.createElement('button');
+   btn.textContent=means[key].toFixed(digits);
+   btn.title='Creativity '+c+', guard '+g;
+   btn.className=key===choice?'active':'';
+   btn.style.background='hsl(165 45% '+(12+24*(means[key]-lo)/(hi-lo||1))+'%)';
+   btn.onclick=()=>{choice=key;update();render()};
+   tr.insertCell().append(btn)
+  }
+ }
+ el('current').textContent='Selected '+means[choice].toFixed(digits)+' · Default '+means['3_6'].toFixed(digits)+' · Highest '+hi.toFixed(digits)+' at '+best.replace('_',' / ')+' · '+scores[best].length+' measurements per setting';
+}
+for(const id of ['scene','compare'])el(id).onchange=render;
+for(const id of ['metric','noise','group'])el(id).onchange=update;
+for(const input of document.querySelectorAll('input'))input.oninput=()=>{
+ document.querySelector('figure').style.setProperty('--split',input.value+'%');
+ for(const slider of document.querySelectorAll('input'))slider.value=input.value;
+};
+update();render();
+</script></html>

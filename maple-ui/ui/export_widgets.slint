@@ -1,0 +1,313 @@
+// Controls shared by the export setup modal and the export review window.
+// Custom-drawn like the rest of Maple (no std-widgets style), on Theme tokens.
+import { Theme } from "theme.slint";
+
+// Footer / toolbar button. `primary` is the accent fill for the one
+// affirmative action on a surface; disabled buttons swallow clicks.
+export component DialogButton inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <string> tooltip: "";
+    callback clicked;
+
+    height: 34px;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-btn;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.primary
+        ? (ta.has-hover && root.enabled ? Theme.accent.darker(0.12) : Theme.accent)
+        : (ta.has-hover && root.enabled ? Theme.border.with-alpha(0.5) : Theme.surface);
+    border-width: 1px;
+    border-color: root.primary ? Theme.accent : Theme.border;
+    animate background { duration: 100ms; }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        Text {
+            text: root.text;
+            color: root.primary ? Theme.accent-fg : Theme.ink;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One option of a segmented choice (format, backend, aspect, scale).
+export component OptionChip inherits Rectangle {
+    in property <string> text: "";
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: 28px;
+    horizontal-stretch: 0;
+    min-width: label.preferred-width + 20px;
+    border-radius: 7px;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: root.active
+        ? Theme.accent-tint
+        : (ta.has-hover && root.enabled ? Theme.border.with-alpha(0.6) : Theme.field);
+    border-width: 1px;
+    border-color: root.active ? Theme.accent : Theme.border;
+    animate background { duration: 100ms; }
+
+    label := Text {
+        text: root.text;
+        color: root.active ? Theme.accent-text : Theme.ink-2;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Upper-case section caption ("FRAMING", "ADJUSTMENTS").
+export component SectionCaption inherits Text {
+    color: Theme.ink-3;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+
+// Checkbox with a label. `checked` is two-way; `toggled` fires after a click.
+export component CheckRow inherits Rectangle {
+    in property <string> text: "";
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: 26px;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 16px; height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.accent : Theme.ink-3;
+            background: root.checked ? Theme.accent : transparent;
+            Path {
+                visible: root.checked;
+                width: 12px; height: 12px;
+                x: 2px; y: 2px;
+                viewbox-width: 24; viewbox-height: 24;
+                fill: transparent;
+                stroke: #FFFFFF;
+                stroke-width: 2px;
+                commands: "M4 12L10 18L20 6";
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// Labelled slider with a numeric readout that accepts typing, an individual
+// reset, and keyboard steps while focused (arrows `step`, Shift+arrows
+// `fine-step`). `edited` fires for every change the user makes; Rust is the
+// owner of the value and writes it back through `value`.
+export component ValueSlider inherits Rectangle {
+    in property <string> label: "";
+    in property <float> value: 0;
+    in property <float> minimum: -100;
+    in property <float> maximum: 100;
+    in property <float> neutral: 0;
+    in property <float> step: 1;
+    in property <float> fine-step: 0.1;
+    // Digits after the decimal point in the readout (0, 1 or 2).
+    in property <int> decimals: 0;
+    in property <string> unit: "";
+    in property <bool> enabled: true;
+    callback edited(float);
+
+    property <float> span: max(0.000001, root.maximum - root.minimum);
+    property <float> frac: (clamp(root.value, root.minimum, root.maximum) - root.minimum) / root.span;
+    property <float> neutral-frac: (clamp(root.neutral, root.minimum, root.maximum) - root.minimum) / root.span;
+    property <float> scale10: root.decimals >= 2 ? 100 : (root.decimals == 1 ? 10 : 1);
+    property <string> readout: (round(root.value * root.scale10) / root.scale10) + root.unit;
+
+    function emit(v: float) {
+        root.edited(clamp(round(v * root.scale10) / root.scale10, root.minimum, root.maximum));
+    }
+
+    height: 30px;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.label;
+            width: 92px;
+            color: Theme.ink-2;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        track-area := Rectangle {
+            horizontal-stretch: 1;
+            min-width: 60px;
+            // Track
+            Rectangle {
+                y: (parent.height - 4px) / 2;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.border;
+            }
+            // Fill from neutral to value
+            Rectangle {
+                y: (parent.height - 4px) / 2;
+                height: 4px;
+                x: parent.width * min(root.frac, root.neutral-frac);
+                width: parent.width * abs(root.frac - root.neutral-frac);
+                background: Theme.accent;
+            }
+            // Thumb
+            Rectangle {
+                width: 14px; height: 14px;
+                border-radius: 7px;
+                x: parent.width * root.frac - self.width / 2;
+                y: (parent.height - self.height) / 2;
+                background: #FFFFFF;
+                border-width: focus.has-focus ? 2px : 1px;
+                border-color: focus.has-focus ? Theme.accent : Theme.ink-3;
+                drop-shadow-blur: 2px;
+                drop-shadow-color: #00000030;
+            }
+            ta := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        focus.focus();
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        root.emit(root.minimum + clamp(self.mouse-x / self.width, 0, 1) * root.span);
+                    }
+                }
+                clicked => {
+                    root.emit(root.minimum + clamp(self.mouse-x / self.width, 0, 1) * root.span);
+                }
+                double-clicked => { root.edited(root.neutral); }
+            }
+            focus := FocusScope {
+                enabled: root.enabled;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.DownArrow {
+                        root.emit(root.value - (event.modifiers.shift ? root.fine-step : root.step));
+                        return accept;
+                    }
+                    if event.text == Key.RightArrow || event.text == Key.UpArrow {
+                        root.emit(root.value + (event.modifiers.shift ? root.fine-step : root.step));
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+
+        // Typed entry: Enter applies, Escape or focus loss restores.
+        Rectangle {
+            width: 52px;
+            border-radius: 5px;
+            background: entry.has-focus ? Theme.field : transparent;
+            border-width: entry.has-focus ? 1px : 0;
+            border-color: Theme.border;
+            entry := TextInput {
+                x: 4px;
+                width: parent.width - 8px;
+                enabled: root.enabled;
+                text: root.readout;
+                color: root.value == root.neutral ? Theme.ink-3 : Theme.ink;
+                font-size: 12px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => {
+                    if self.text.is-float() {
+                        root.emit(self.text.to-float());
+                    }
+                    self.text = root.readout;
+                    focus.focus();
+                }
+            }
+        }
+
+        // Individual reset — only while the value is off neutral.
+        Rectangle {
+            width: 18px;
+            reset-icon := Text {
+                visible: root.value != root.neutral && root.enabled;
+                text: "↺";
+                color: reset-ta.has-hover ? Theme.accent-text : Theme.ink-3;
+                font-size: 14px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            reset-ta := TouchArea {
+                enabled: root.value != root.neutral && root.enabled;
+                clicked => { root.edited(root.neutral); }
+            }
+        }
+    }
+}
+
+// One preflight finding: 0 = info, 1 = warning, 2 = blocking error.
+export struct Notice {
+    level: int,
+    text: string,
+}
+
+export component NoticeRow inherits Rectangle {
+    in property <Notice> notice;
+    min-height: 22px;
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 8px; height: 8px;
+            y: 6px;
+            border-radius: 4px;
+            background: root.notice.level == 2 ? Theme.rejected
+                : (root.notice.level == 1 ? Theme.marked : Theme.success);
+        }
+        Text {
+            text: root.notice.text;
+            color: root.notice.level == 2 ? Theme.rejected : Theme.ink-2;
+            font-size: 12px;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+}

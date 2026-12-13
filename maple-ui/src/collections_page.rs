@@ -70,6 +70,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(name);
                 win.set_library_active_collection_id(collection_id);
+                win.set_library_collection_view_id(collection_id);
                 win.set_page(crate::Page::Library);
             }
         }

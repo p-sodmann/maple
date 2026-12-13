@@ -1,0 +1,38 @@
+[project]
+name = "enhance"
+version = "0.1.0"
+description = "Zoom. Enhance. Local AI enhancement for low-quality phone photos."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch>=2.15",         # CUDA 13.2 default build; Blackwell (sm_120) supported
+    "torchvision",
+    "spandrel>=0.4",
+    "opencv-python>=4.9",
+    "numpy>=1.26",
+    "pillow>=10",
+]
+
+[project.optional-dependencies]
+heic = ["pillow-heif>=0.16"]             # iPhone .HEIC input
+faces = ["facexlib>=0.3"]                # --faces
+codeformer = ["spandrel-extra-arches"]   # --face-model codeformer (non-commercial weights)
+check = ["lpips>=0.1.4"]                 # --check
+all = ["enhance[heic,faces,codeformer,check]"]
+kandinsky = [
+    "kandinsky-image-sr",
+]
+
+[tool.uv]
+package = false   # plain script project: `uv run enhance.py ...`
+
+# CUDA 13.2 wheels on Linux/Windows (PyPI's Windows torch is CPU-only), PyPI on macOS.
+# Needs a recent NVIDIA driver (R580+); `nvidia-smi` shows the max CUDA it supports.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+torchvision = [{ index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+kandinsky-image-sr = { url = "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF/resolve/main/python/kandinsky_image_sr-1.1.1-py3-none-any.whl" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true   # only torch/torchvision come from here

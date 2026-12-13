@@ -14,12 +14,16 @@ import { FaceTagWindow } from "face_tag.slint";
 import { PeoplePage, PersonItem } from "people.slint";
 import { DebugCompareWindow } from "debug_compare.slint";
 import { PathTemplateWindow } from "path_template.slint";
+import { ExportSetupWindow, ScopeOption } from "export_setup.slint";
+import { Notice } from "export_widgets.slint";
+import { ExportReviewWindow, FilmItem } from "export_review.slint";
 
 // Re-export second-window types so Rust can build & show them.
 export { ThumbItem, DateGroup, DetailWindow, CollectionChip, FaceBox, FacePersonSuggestion,
          ImportWindow, ImportItem, SettingsWindow, CollectionsWindow, CollectionEntry,
          FaceTagWindow, ImportLocation, PersonItem, DebugCompareWindow, PathTemplateWindow,
-         SyncPeerItem }
+         SyncPeerItem, ExportSetupWindow, ScopeOption, Notice,
+         ExportReviewWindow, FilmItem }
 
 export enum Page { library, import, people, collections }
 
@@ -224,6 +228,35 @@ component SelectToggle inherits Rectangle {
 }
 
 // ── Top-bar toggle switch ──────────────────────────────────────────
+
+// Plain header action button, styled to sit beside `TopBarToggle`.
+component TopBarButton inherits Rectangle {
+    in property <string> label;
+    // Subtle = status-like (queue indicator); otherwise an accent outline.
+    in property <bool> subtle: false;
+    callback clicked;
+
+    height: 38px;
+    border-radius: Theme.radius-btn;
+    background: ta.has-hover ? (root.subtle ? Theme.field : Theme.accent-tint) : transparent;
+    border-width: 1px;
+    border-color: root.subtle ? Theme.border : Theme.accent;
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.label;
+            color: root.subtle ? Theme.ink-2 : Theme.accent-text;
+            font-size: 13.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
 
 component TopBarToggle inherits Rectangle {
     in property <string> label;
@@ -435,6 +468,14 @@ export component AppWindow inherits Window {
     // Collections gallery card (-1 = not filtered to a single collection).
     // Highlights the matching sidebar dot and gallery card.
     in property <int> library-active-collection-id: -1;
+    // Id of the collection the Library grid is *showing* (opened from the
+    // Collections page), -1 otherwise. Unlike `library-active-collection-id`
+    // this is not moved by select-mode's sidebar dots, which change the
+    // editing target without changing what the grid lists — the export
+    // action must follow the listing.
+    in property <int> library-collection-view-id: -1;
+    // Export queue indicator: "2 running · 5 queued", empty when idle.
+    in property <string> export-queue-label: "";
 
     // ── AI / faces toggle state (library top-bar) ─────────────────
     in-out property <bool> ai-on:    false;
@@ -483,6 +524,8 @@ export component AppWindow inherits Window {
     callback toggle-faces;
     callback toggle-date-view;
     callback toggle-local-only;
+    callback library-export-collection;
+    callback export-queue-clicked;
     callback detect-faces-clicked;
     callback tag-faces-clicked;
 
@@ -989,6 +1032,17 @@ export component AppWindow inherits Window {
                                 label: "Hide Remote  " + root.remote-count;
                                 checked: root.local-only-on;
                                 toggled => { root.toggle-local-only(); }
+                            }
+
+                            if root.export-queue-label != "": TopBarButton {
+                                label: root.export-queue-label;
+                                subtle: true;
+                                clicked => { root.export-queue-clicked(); }
+                            }
+
+                            if root.library-collection-view-id >= 0: TopBarButton {
+                                label: "Export collection…";
+                                clicked => { root.library-export-collection(); }
                             }
                         }
                     }
