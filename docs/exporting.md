@@ -113,6 +113,30 @@ the queued export with your new settings. A photo that is already exporting or
 exported offers **Export new version**, which keeps the earlier file and adds
 another one.
 
+### Checking an export against the original
+
+Once a photo's export is saved, **Compare export** (or **V**) shows the
+exported file in place of the editing preview. Press **Space** to switch
+between the export and the original, and press Space again to switch back.
+
+The original is shown with the same framing as the export (rotation, flips,
+straightening and crop) and at the same pixel size, but without colour
+adjustments or enhancement. Nothing moves when you switch, so whatever changes
+on screen was done by the adjustments, restoration or upscaling.
+
+| Action | Mouse | Key |
+|---|---|---|
+| Switch between export and original | **Showing export / original** button | Space |
+| Zoom in or out at the pointer | scroll wheel | + / − |
+| Whole picture | **Fit** | 0 |
+| One export pixel per screen pixel | **100%** | 1 |
+| Move around | drag | |
+| Back to editing | **Back to editing** | Esc |
+
+Zoom and position stay the same when you switch, so you can zoom in on one
+detail and flip between the two versions. If the exported file has been moved
+or deleted, the view says so.
+
 ### Edits carry over to the next export
 
 Maple remembers each photo's framing (rotation, flips, straightening, crop and

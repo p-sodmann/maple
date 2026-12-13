@@ -25,6 +25,7 @@ use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
 use crate::AppWindow;
 
+pub(crate) mod compare;
 pub(crate) mod dispatch;
 pub(crate) mod enhance;
 pub(crate) mod preview;

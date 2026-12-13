@@ -52,44 +52,75 @@ component IconButton inherits Rectangle {
     }
 }
 
-// One crop handle. Reports drag begin/move/end with the pointer delta from
-// the press, in frame fractions.
-component CropHandle inherits TouchArea {
-    in property <int> handle;
+// The crop's one pointer surface. Reports drag begin/move/end for a handle
+// (0 = move the whole crop, 1–8 corners and edges clockwise from top-left)
+// with the pointer delta from the press, in frame fractions.
+//
+// It covers the whole preview area and never moves, which is the point:
+// `mouse - press` in its own coordinates is exactly how far the pointer
+// travelled. The handles used to be TouchAreas bound to the crop, measuring
+// the pointer against their own position while the drag was moving that
+// position, so the crop ran ahead of the cursor. Hit-testing here, against
+// the same rectangles the handle squares are drawn at, keeps the
+// measurement in a frame that holds still.
+component CropSurface inherits TouchArea {
+    in property <length> cx0;
+    in property <length> cy0;
+    in property <length> cx1;
+    in property <length> cy1;
     in property <length> frame-w;
     in property <length> frame-h;
-    in property <bool> visual: true;
     callback drag(int, float, float, int);
 
-    // Measured in window coordinates: the handle is bound to the crop and
-    // moves while it is dragged, so its own `mouse-x - pressed-x` would be
-    // the motion since the last redraw rather than since the press.
-    property <length> start-x;
-    property <length> start-y;
+    property <int> active: -1;
+    property <length> press-x;
+    property <length> press-y;
+
+    pure function near(px: length, py: length, fx: float, fy: float) -> bool {
+        return abs(px - (root.cx0 + (root.cx1 - root.cx0) * fx)) <= 12px
+            && abs(py - (root.cy0 + (root.cy1 - root.cy0) * fy)) <= 12px;
+    }
+    // Corners first, then edge midpoints, then the interior (inset 10 px so
+    // an edge is never shadowed by a move).
+    pure function hit(px: length, py: length) -> int {
+        if (root.near(px, py, 0, 0)) { return 1; }
+        if (root.near(px, py, 1, 0)) { return 3; }
+        if (root.near(px, py, 1, 1)) { return 5; }
+        if (root.near(px, py, 0, 1)) { return 7; }
+        if (root.near(px, py, 0.5, 0)) { return 2; }
+        if (root.near(px, py, 1, 0.5)) { return 4; }
+        if (root.near(px, py, 0.5, 1)) { return 6; }
+        if (root.near(px, py, 0, 0.5)) { return 8; }
+        if (px >= root.cx0 + 10px && px <= root.cx1 - 10px && py >= root.cy0 + 10px && py <= root.cy1 - 10px) { return 0; }
+        return -1;
+    }
+    property <int> under: root.active >= 0 ? root.active : (self.has-hover ? root.hit(self.mouse-x, self.mouse-y) : -1);
+    mouse-cursor: root.under == 0 ? MouseCursor.move
+        : root.under == 1 || root.under == 5 ? MouseCursor.nwse-resize
+        : root.under == 3 || root.under == 7 ? MouseCursor.nesw-resize
+        : root.under == 2 || root.under == 6 ? MouseCursor.ns-resize
+        : root.under == 4 || root.under == 8 ? MouseCursor.ew-resize
+        : MouseCursor.default;
+
     pointer-event(e) => {
-        if e.kind == PointerEventKind.down {
-            self.start-x = self.absolute-position.x + self.mouse-x;
-            self.start-y = self.absolute-position.y + self.mouse-y;
-            root.drag(root.handle, 0, 0, 0);
-        } else if e.kind == PointerEventKind.up {
-            root.drag(root.handle, (self.absolute-position.x + self.mouse-x - self.start-x) / max(1px, root.frame-w),
-                (self.absolute-position.y + self.mouse-y - self.start-y) / max(1px, root.frame-h), 2);
+        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+            root.active = root.hit(self.mouse-x, self.mouse-y);
+            if root.active >= 0 {
+                root.press-x = self.mouse-x;
+                root.press-y = self.mouse-y;
+                root.drag(root.active, 0, 0, 0);
+            }
+        } else if e.kind == PointerEventKind.up && root.active >= 0 {
+            root.drag(root.active, (self.mouse-x - root.press-x) / max(1px, root.frame-w),
+                (self.mouse-y - root.press-y) / max(1px, root.frame-h), 2);
+            root.active = -1;
         }
     }
     moved => {
-        if self.pressed {
-            root.drag(root.handle, (self.absolute-position.x + self.mouse-x - self.start-x) / max(1px, root.frame-w),
-                (self.absolute-position.y + self.mouse-y - self.start-y) / max(1px, root.frame-h), 1);
+        if self.pressed && root.active >= 0 {
+            root.drag(root.active, (self.mouse-x - root.press-x) / max(1px, root.frame-w),
+                (self.mouse-y - root.press-y) / max(1px, root.frame-h), 1);
         }
-    }
-    if root.visual: Rectangle {
-        x: (parent.width - 12px) / 2;
-        y: (parent.height - 12px) / 2;
-        width: 12px; height: 12px;
-        background: #FFFFFF;
-        border-radius: 2px;
-        border-width: 1px;
-        border-color: #00000060;
     }
 }
 
@@ -186,6 +217,20 @@ export component ExportReviewWindow inherits Window {
     in-out property <bool> line-tool;
     in property <string> line-proposal;        // "" or "−2.35°"
 
+    // ── Compare an export with its original ───────────────────────
+    // Rust renders both at the view's size on every view change; which
+    // one is on screen is decided here, so the toggle is instant.
+    in property <bool> can-compare;            // the current photo has a saved export
+    in property <bool> compare-open;
+    in property <image> compare-export;
+    in property <image> compare-original;
+    in property <length> compare-img-w;
+    in property <length> compare-img-h;
+    in-out property <bool> compare-showing-original;
+    in property <int> compare-zoom-mode;       // 0 fit, 1 100 %, 2 other
+    in property <string> compare-info;         // "4000 × 3000 · 25 %"
+    in property <string> compare-status;       // loading / error, "" when drawn
+
     // The preview area's size, for Rust to render to.
     out property <int> area-px-w: preview-area.width / 1px;
     out property <int> area-px-h: preview-area.height / 1px;
@@ -249,6 +294,11 @@ export component ExportReviewWindow inherits Window {
     callback line-drawn(float, float, float, float);
     callback line-apply;
     callback line-cancel;
+    callback compare-requested;
+    callback compare-closed;
+    callback compare-zoom(int);                // 0 fit, 1 100 %, 2 in, 3 out
+    callback compare-wheel(float, length, length);
+    callback compare-pan(length, length);
 
     callback turn(int);                        // -1 left, +1 right
     callback flip(int);                        // 0 horizontal, 1 vertical
@@ -300,8 +350,26 @@ export component ExportReviewWindow inherits Window {
     property <bool> line-active;
 
     forward-focus: keys;
+    changed compare-open => {
+        // Space has to reach the scope below, not a text field.
+        if root.compare-open { keys.focus(); }
+    }
     keys := FocusScope {
         key-pressed(event) => {
+            if root.compare-open {
+                if event.text == Key.Escape { root.compare-closed(); return accept; }
+                if event.text == " " {
+                    if !event.repeat { root.compare-showing-original = !root.compare-showing-original; }
+                    return accept;
+                }
+                if event.text == "0" { root.compare-zoom(0); return accept; }
+                if event.text == "1" { root.compare-zoom(1); return accept; }
+                if event.text == "+" || event.text == "=" { root.compare-zoom(2); return accept; }
+                if event.text == "-" { root.compare-zoom(3); return accept; }
+            } else if (event.text == "v" || event.text == "V") && root.can-compare {
+                root.compare-requested();
+                return accept;
+            }
             if event.text == Key.Escape {
                 if root.apply-confirm-open { root.apply-confirm-open = false; return accept; }
                 if root.queue-open { root.queue-open = false; return accept; }
@@ -386,9 +454,17 @@ export component ExportReviewWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 6px;
-                        IconButton { text: "Fit"; active: root.zoom-mode == 0; clicked => { root.zoom-chosen(0); } }
-                        IconButton { text: "100%"; active: root.zoom-mode == 1; clicked => { root.zoom-chosen(1); } }
-                        Rectangle {
+                        IconButton {
+                            text: "Fit";
+                            active: root.compare-open ? root.compare-zoom-mode == 0 : root.zoom-mode == 0;
+                            clicked => { if root.compare-open { root.compare-zoom(0); } else { root.zoom-chosen(0); } }
+                        }
+                        IconButton {
+                            text: "100%";
+                            active: root.compare-open ? root.compare-zoom-mode == 1 : root.zoom-mode == 1;
+                            clicked => { if root.compare-open { root.compare-zoom(1); } else { root.zoom-chosen(1); } }
+                        }
+                        if !root.compare-open: Rectangle {
                             height: 28px;
                             min-width: hold-text.preferred-width + 18px;
                             horizontal-stretch: 0;
@@ -416,15 +492,25 @@ export component ExportReviewWindow inherits Window {
                                 }
                             }
                         }
-                        IconButton {
+                        if root.compare-open: IconButton {
+                            text: root.compare-showing-original ? "Showing original · Space" : "Showing export · Space";
+                            active: root.compare-showing-original;
+                            clicked => { root.compare-showing-original = !root.compare-showing-original; }
+                        }
+                        if !root.compare-open: IconButton {
                             text: "Straighten by line";
                             active: root.line-tool;
                             clicked => {
                                 if root.line-tool { root.line-cancel(); } else { root.line-tool = true; }
                             }
                         }
+                        if root.can-compare || root.compare-open: IconButton {
+                            text: root.compare-open ? "Back to editing" : "Compare export (V)";
+                            active: root.compare-open;
+                            clicked => { if root.compare-open { root.compare-closed(); } else { root.compare-requested(); } }
+                        }
                         Rectangle { horizontal-stretch: 1; }
-                        if root.line-proposal != "": HorizontalLayout {
+                        if root.line-proposal != "" && !root.compare-open: HorizontalLayout {
                             spacing: 6px;
                             Text {
                                 text: "Rotate to " + root.line-proposal + "?";
@@ -494,37 +580,30 @@ export component ExportReviewWindow inherits Window {
                             if root.dragging-crop: Rectangle { y: parent.height * 2 / 3; height: 1px; background: #FFFFFF70; }
                         }
 
-                        // Handles (interior first so the edges sit above it).
-                        if root.zoom-mode == 0 && !root.line-tool && !root.holding-original: CropHandle {
-                            handle: 0; visual: false;
+                        // Handle squares: drawn here, hit-tested by the surface below.
+                        for h in [
+                            { fx: 0.0, fy: 0.0 }, { fx: 0.5, fy: 0.0 }, { fx: 1.0, fy: 0.0 },
+                            { fx: 1.0, fy: 0.5 }, { fx: 1.0, fy: 1.0 }, { fx: 0.5, fy: 1.0 },
+                            { fx: 0.0, fy: 1.0 }, { fx: 0.0, fy: 0.5 },
+                        ]: Rectangle {
+                            visible: root.zoom-mode == 0 && !root.line-tool && !root.holding-original;
+                            x: parent.cx0 + (parent.cx1 - parent.cx0) * h.fx - 6px;
+                            y: parent.cy0 + (parent.cy1 - parent.cy0) * h.fy - 6px;
+                            width: 12px; height: 12px;
+                            background: #FFFFFF;
+                            border-radius: 2px;
+                            border-width: 1px;
+                            border-color: #00000060;
+                        }
+                        if root.zoom-mode == 0 && !root.line-tool && !root.holding-original: CropSurface {
+                            x: 0; y: 0;
+                            width: parent.width; height: parent.height;
+                            cx0: parent.cx0; cy0: parent.cy0;
+                            cx1: parent.cx1; cy1: parent.cy1;
                             frame-w: root.frame-w; frame-h: root.frame-h;
-                            x: parent.cx0 + 10px; y: parent.cy0 + 10px;
-                            width: max(0px, parent.cx1 - parent.cx0 - 20px);
-                            height: max(0px, parent.cy1 - parent.cy0 - 20px);
-                            mouse-cursor: MouseCursor.move;
                             drag(h, dx, dy, ph) => {
                                 root.dragging-crop = ph != 2;
                                 root.crop-drag(h, dx, dy, ph);
-                            }
-                        }
-                        for h in [
-                            { id: 1, fx: 0.0, fy: 0.0 }, { id: 2, fx: 0.5, fy: 0.0 }, { id: 3, fx: 1.0, fy: 0.0 },
-                            { id: 4, fx: 1.0, fy: 0.5 }, { id: 5, fx: 1.0, fy: 1.0 }, { id: 6, fx: 0.5, fy: 1.0 },
-                            { id: 7, fx: 0.0, fy: 1.0 }, { id: 8, fx: 0.0, fy: 0.5 },
-                        ]: CropHandle {
-                            visible: root.zoom-mode == 0 && !root.line-tool && !root.holding-original;
-                            enabled: self.visible;
-                            handle: h.id;
-                            frame-w: root.frame-w; frame-h: root.frame-h;
-                            width: 24px; height: 24px;
-                            x: parent.cx0 + (parent.cx1 - parent.cx0) * h.fx - 12px;
-                            y: parent.cy0 + (parent.cy1 - parent.cy0) * h.fy - 12px;
-                            mouse-cursor: h.id == 1 || h.id == 5 ? MouseCursor.nwse-resize
-                                : h.id == 3 || h.id == 7 ? MouseCursor.nesw-resize
-                                : h.id == 2 || h.id == 6 ? MouseCursor.ns-resize : MouseCursor.ew-resize;
-                            drag(hid, dx, dy, ph) => {
-                                root.dragging-crop = ph != 2;
-                                root.crop-drag(hid, dx, dy, ph);
                             }
                         }
 
@@ -594,6 +673,84 @@ export component ExportReviewWindow inherits Window {
                             wrap: word-wrap;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                        }
+
+                        // Compare: the exported file against its original,
+                        // over everything above so nothing edits underneath.
+                        if root.compare-open: Rectangle {
+                            x: 0; y: 0;
+                            width: parent.width; height: parent.height;
+                            background: Theme.dark ? #0F0D0B : #2A2622;
+                            // Rust draws exactly the visible region at the
+                            // view's pixel size; this only centres it.
+                            Image {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: root.compare-img-w;
+                                height: root.compare-img-h;
+                                source: root.compare-showing-original ? root.compare-original : root.compare-export;
+                                image-fit: fill;
+                            }
+                            TouchArea {
+                                mouse-cursor: MouseCursor.grab;
+                                property <length> last-x;
+                                property <length> last-y;
+                                pointer-event(e) => {
+                                    if e.kind == PointerEventKind.down {
+                                        self.last-x = self.mouse-x;
+                                        self.last-y = self.mouse-y;
+                                    }
+                                }
+                                moved => {
+                                    root.compare-pan(self.mouse-x - self.last-x, self.mouse-y - self.last-y);
+                                    self.last-x = self.mouse-x;
+                                    self.last-y = self.mouse-y;
+                                }
+                                scroll-event(e) => {
+                                    root.compare-wheel(e.delta-y / 1px, self.mouse-x, self.mouse-y);
+                                    return accept;
+                                }
+                            }
+                            Rectangle {
+                                x: 10px; y: 10px;
+                                height: 26px;
+                                width: badge.preferred-width + 18px;
+                                border-radius: 6px;
+                                background: root.compare-showing-original ? #000000C0 : Theme.accent;
+                                badge := Text {
+                                    text: root.compare-showing-original ? "ORIGINAL · same framing, no edits" : "EXPORT";
+                                    color: #FFFFFF;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                x: 10px;
+                                y: parent.height - 34px;
+                                height: 24px;
+                                width: hint.preferred-width + 16px;
+                                border-radius: 6px;
+                                background: #000000A0;
+                                hint := Text {
+                                    text: root.compare-info + "   ·   Space toggle · wheel zoom · 0 fit · 1 100% · Esc back";
+                                    color: #FFFFFF;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if root.compare-status != "": Text {
+                                x: 20px; width: parent.width - 40px;
+                                text: root.compare-status;
+                                color: #FFFFFFC0;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                     }
 

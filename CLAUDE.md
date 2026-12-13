@@ -888,6 +888,25 @@ single binary; the backend is fixed at compile time.
   `ai_available()` caches only a *yes*, so installing needs no restart.
   The GPU acceptance test is `#[ignore]`d:
   `cargo test -p maple-ui --lib -- --ignored mixed_batch --nocapture`.
+  **Compare puts the original on the export's pixel grid**
+  (`maple-ui/src/export/compare.rs`): a Saved job's file is shown against its
+  source drawn through the *job's* frozen `edits.geometry` (not the draft,
+  which may have moved on), no adjustments, no enhancement, export pixel
+  `(x, y)` mapped to the same fraction of the effective crop
+  (`original_view`). That is what makes the Space toggle meaningful, since
+  whatever changes on screen is what colour, restore and SR did, and
+  `the_original_lines_up_with_a_real_export` holds it to a real
+  `render_export` (0.24 mean difference aligned, 10 when shifted by 4 px). The worker
+  renders *both* at the view's physical size on every zoom/pan, so the toggle
+  is a Slint property flip. The original is sampled from the source decode
+  via `render_view`, never made full-size.
+  **The crop is dragged on one stationary surface** (`CropSurface` in
+  `export_review.slint`), which hit-tests the handle rectangles itself. The
+  handles used to be TouchAreas bound to the crop that measured the pointer as
+  `absolute-position + mouse-x`. For elements inside a `for` repeater that
+  double-counted the handle's own movement: measured with synthetic events,
+  an edge handle moved the crop 690 px for 60 px of pointer travel. Measure a
+  drag in a frame that does not move with it.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database
