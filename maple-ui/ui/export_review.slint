@@ -252,6 +252,7 @@ export component ExportReviewWindow inherits Window {
     in property <float> saturation;
     in property <float> shadows;
     in property <float> highlights;
+    in property <float> auto-amount;           // 0 off … 100, the AdaInt LUT's share
 
     // ── Enhancement ───────────────────────────────────────────────
     in property <bool> ai-available;
@@ -266,7 +267,6 @@ export component ExportReviewWindow inherits Window {
     in property <float> seedvr2-guard;
     in property <bool> adaptive;
     in property <int> jpeg-repair;             // 0 auto, 1 off, 2 always
-    in property <bool> auto-tone;
     in property <bool> faces;
     in-out property <bool> advanced-open;
     in property <string> backend-note;
@@ -309,8 +309,9 @@ export component ExportReviewWindow inherits Window {
     callback custom-aspect-edited(string, string);
     callback reset-framing;
 
-    callback adjust-edited(int, float);        // 0 temp … 5 highlights
+    callback adjust-edited(int, float);        // 0 temp … 5 highlights, 6 auto
     callback reset-adjustments;
+    callback auto-clicked;
 
     callback denoise-edited(float);
     callback backend-chosen(int);
@@ -323,7 +324,6 @@ export component ExportReviewWindow inherits Window {
     callback seedvr2-guard-edited(float);
     callback adaptive-toggled(bool);
     callback jpeg-repair-chosen(int);
-    callback auto-tone-toggled(bool);
     callback faces-toggled(bool);
     callback apply-to-remaining;
 
@@ -862,7 +862,21 @@ export component ExportReviewWindow inherits Window {
                             HorizontalLayout {
                                 SectionCaption { text: "ADJUSTMENTS"; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
+                                IconButton {
+                                    text: "Auto";
+                                    tooltip: root.auto-amount > 0 ? "Automatic tone is on: click to turn it off" : "Automatic tone: a network predicts a colour and tone correction for this photo";
+                                    active: root.auto-amount > 0;
+                                    clicked => { root.auto-clicked(); }
+                                }
+                                Rectangle { width: 6px; }
                                 IconButton { text: "Reset"; clicked => { root.reset-adjustments(); } }
+                            }
+                            if root.auto-amount > 0: ValueSlider {
+                                label: "Auto";
+                                value: root.auto-amount;
+                                minimum: 0; maximum: 100; neutral: 0;
+                                unit: "%";
+                                edited(v) => { root.adjust-edited(6, v); }
                             }
                             ValueSlider { label: "Temperature"; value: root.temperature; edited(v) => { root.adjust-edited(0, v); } }
                             ValueSlider { label: "Brightness"; value: root.brightness; edited(v) => { root.adjust-edited(1, v); } }
@@ -1028,12 +1042,6 @@ export component ExportReviewWindow inherits Window {
                                     clicked => { root.jpeg-repair-chosen(i); }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
-                            }
-                            if root.advanced-open: CheckRow {
-                                text: "Automatic tone (white balance, local contrast)";
-                                checked: root.auto-tone;
-                                enabled: root.ai-available;
-                                toggled(v) => { root.auto-tone-toggled(v); }
                             }
                             if root.advanced-open: CheckRow {
                                 text: "Restore faces";

@@ -26,3 +26,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Where the tests (and the `autotone` example) find the Auto model the app
+# downloaded: `config_dir()/models`.
+maple-state = { path = "../maple-state" }

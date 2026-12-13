@@ -16,6 +16,10 @@
 # Resources/enhance/install.sh, which copies them into the config dir and
 # builds the Python environment there.
 #
+# The Auto adjustment's model is not bundled either: Resources/adaint/fetch_model.py
+# (standard library only, so it runs from the read-only bundle) downloads it into
+# the config dir the first time Auto is clicked.
+#
 # Settings and the library live in the config dir, not inside the bundle, so
 # re-running this replaces the app without touching any data.
 #
@@ -74,6 +78,10 @@ git ls-files -z --cached --others --exclude-standard scripts/enhance \
       cp -p "$f" "$S/Contents/Resources/enhance/$rel"
     done
 chmod +x "$S/Contents/Resources/enhance/install.sh"
+
+# The Auto model's fetcher (maple-ui/src/export/auto_model.rs looks here).
+mkdir -p "$S/Contents/Resources/adaint"
+cp -p scripts/adaint/fetch_model.py "$S/Contents/Resources/adaint/"
 
 ICON_KEY=""
 if [[ -f assets/Maple.icns ]]; then

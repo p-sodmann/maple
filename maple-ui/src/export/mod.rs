@@ -25,6 +25,7 @@ use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
 use crate::AppWindow;
 
+pub(crate) mod auto_model;
 pub(crate) mod compare;
 pub(crate) mod dispatch;
 pub(crate) mod enhance;
@@ -93,6 +94,8 @@ pub(crate) fn init(window: &AppWindow, thumbs: Arc<maple_db::ThumbnailCache>) {
         tracing::warn!("export: could not save state: {e}");
     }
     let looks = store.load_looks();
+    // Auto's model, downloaded on first use; jobs and previews look here.
+    maple_export::adaint::configure(auto_model::path());
     let dispatcher = dispatch::Dispatcher::start(Box::new(AppExecutor { worker: enhance::WorkerHandle::default() }));
     MANAGER.with(|m| *m.borrow_mut() = Some(Manager { store, state, looks, thumbs: Some(thumbs), dispatcher, ai: None }));
     SHELL.with(|s| *s.borrow_mut() = Some(window.as_weak()));

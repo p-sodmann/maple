@@ -341,7 +341,7 @@ mod tests {
             ..maple_export::Edits::default()
         };
         let srcf = image::DynamicImage::ImageRgb8(src.clone()).to_rgba32f();
-        let exported = image::DynamicImage::ImageRgba32F(maple_export::render::render_export(&srcf, &edits)).to_rgb8();
+        let exported = image::DynamicImage::ImageRgba32F(maple_export::render::render_export(&srcf, &edits).unwrap()).to_rgb8();
         let (w, h) = exported.dimensions();
         let l = Loaded { token: 1, export: Pair::new(exported.clone()), source: Pair::new(src), geometry: edits.geometry };
 

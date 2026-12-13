@@ -7,8 +7,8 @@
 //! |---|---|
 //! | decode, hash check, EXIF orientation | Maple (`export::load`) |
 //! | quarter turns, flips, straighten, crop | Maple (`render::warp_crop`) |
-//! | JPEG repair, denoise, automatic tone | worker `restore` |
-//! | manual adjustments | Maple (`adjust::Prepared`, as in the preview) |
+//! | JPEG repair, denoise | worker `restore` |
+//! | automatic tone (AdaInt LUT), manual adjustments | Maple (`render::prepare`, as in the preview) |
 //! | SR, frequency guard, strength blend, faces | worker `upscale` |
 //! | alpha, metadata, encoding, atomic publish | Maple (`export::save`) |
 //!
@@ -28,7 +28,6 @@ use std::time::Duration;
 use image::{ImageBuffer, Luma, Rgb, Rgba, Rgba32FImage};
 use serde_json::{json, Value};
 
-use crate::adjust::Prepared;
 use crate::enhance_env::EnhanceEnv;
 use crate::export::{self, Reader};
 use crate::geometry;
@@ -358,7 +357,6 @@ pub fn options(enh: &Enhancement, jpeg: bool, use_sr: bool) -> Value {
     json!({
         "denoise": enh.denoise,
         "jpeg": jpeg,
-        "auto_tone": enh.auto_tone,
         "adaptive": enh.adaptive,
         "use_sr": use_sr,
         "backend": enh.backend.cli_name().unwrap_or("off"),
@@ -403,7 +401,7 @@ pub fn run_job(w: &mut WorkerHandle, job: &Job, read: Reader, scratch_root: &Pat
     let id = job.id.to_string();
 
     let mut sr_weights = Value::Null;
-    if jpeg || enh.denoise > 0.0 || enh.auto_tone || enh.adaptive {
+    if jpeg || enh.denoise > 0.0 || enh.adaptive {
         write_npy(Path::new(&path("in.npy")), &rgb, ch, cw, 3).map_err(|err| err.to_string())?;
         let r = w.call(
             json!({ "id": id, "op": "restore", "input": path("in.npy"), "output": path("restored.npy"), "options": opts }),
@@ -417,7 +415,9 @@ pub fn run_job(w: &mut WorkerHandle, job: &Job, read: Reader, scratch_root: &Pat
         sr_weights = r["sr_weights"].clone();
     }
 
-    let prep = Prepared::new(&e.adjustments);
+    // Automatic tone reads the whole oriented photo, before restoration —
+    // the same input the preview predicted its LUT from.
+    let prep = render::prepare(&e.adjustments, || Ok(crate::adaint::installed()?.lut_for_rgba32f(&loaded.image)))?;
     if !prep.is_neutral() {
         progress("adjusting");
         prep.apply_rgbf(&mut rgb, threads());

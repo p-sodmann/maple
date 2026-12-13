@@ -40,7 +40,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(done), 2, events)
         r = np.load(self.dir / "r.npy")
         self.assertEqual(r.shape, self.img.shape)
-        self.assertFalse(np.allclose(r, self.img), "auto tone changed the pixels")
+        # Maple owns tone now: a stale "auto_tone" from an older Maple is
+        # ignored, and a restore with nothing else to do is the identity.
+        np.testing.assert_allclose(r, self.img, atol=1e-6)
         u = np.load(self.dir / "u.npy")
         self.assertEqual(u.shape, (48, 64, 3))
         self.assertEqual(u.dtype, np.float32)

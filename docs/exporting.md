@@ -72,10 +72,29 @@ the photo.
 
 ### Adjustments
 
+**Auto** asks a small neural network (AdaInt) how this photo should look and
+applies its answer as a colour and tone correction, at once and in the
+preview. An **Auto** slider then sets how much of it to use (100% is the
+network's full suggestion); click **Auto** again, or drag the slider to 0, to
+turn it off. The network looks at the whole photo, so cropping or zooming
+never changes its suggestion, and the export uses exactly the correction you
+saw. It was trained on professional edits of camera raw photos, so on photos
+a phone has already processed it can push contrast and colour further than
+you want. That is what the slider is for. It adds a fraction of a second
+per photo and does not need the AI enhancement tools.
+
+The first click on **Auto** downloads its model (2.5 MB, once) into Maple's
+settings folder; Auto switches on when it arrives. This needs Python 3 and a
+network connection. To download it ahead of time, or on a machine where the
+automatic download fails, run `python3 scripts/adaint/fetch_model.py`. An
+export that uses Auto fails with a clear message if the model has since been
+removed, rather than exporting without the correction you approved.
+
 The sliders are **Temperature**, **Brightness**, **Contrast**, **Saturation**,
-**Shadows** and **Highlights**. Each one has a ↺ button that resets it alone,
+**Shadows** and **Highlights**. They apply on top of Auto, so you can correct
+its suggestion. Each one has a ↺ button that resets it alone,
 and double-clicking a slider also resets it. When every slider is at its
-neutral value, the colours are not changed at all.
+neutral value and Auto is off, the colours are not changed at all.
 
 ### Enhancement
 
@@ -88,14 +107,15 @@ neutral value, the colours are not changed at all.
 | **Creativity** (Kandinsky) | how much new detail the model may invent (0–8, default 3) |
 | **Guard** (Kandinsky, SeedVR2) | keeps the original's broad shapes and colours and takes only fine detail from the model, in output pixels. 0 turns the guard off |
 | **Adaptive** | varies denoising and upscaling according to how much detail each area has |
-| **Advanced** | JPEG repair (Auto repairs JPEG sources only), automatic tone, face restoration |
+| **Advanced** | JPEG repair (Auto repairs JPEG sources only), face restoration |
 
 Kandinsky and SeedVR2 are *generative*: they invent plausible detail, and they
 still run at 1×. Use them for holiday photos, not for reading a number plate.
 Each model keeps its own settings, so switching models and back loses nothing.
 
 **Apply to remaining…** copies this photo's colour, enhancement and size
-settings to every photo you have not reviewed or exported yet. It never copies
+settings to every photo you have not reviewed or exported yet. Auto is copied
+as an amount: each photo gets its own correction, not this photo's. It never copies
 framing, and it never changes exports that are already queued.
 
 ### Moving through the photos

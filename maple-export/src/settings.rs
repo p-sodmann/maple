@@ -135,9 +135,17 @@ impl Geometry {
 
 // ── Adjustments ───────────────────────────────────────────────────
 
-/// Manual colour adjustments, each −100..=100 with 0 neutral. Applied
-/// identically by the preview and the full render (see [`crate::adjust`]).
-/// Independent of `enhance.py`'s `--contrast`, which mixes CLAHE.
+/// Colour adjustments. The manual sliders are each −100..=100 with 0
+/// neutral; `auto` is 0..=100, how much of the photo's AdaInt LUT to mix in
+/// (0 off). Applied identically by the preview and the full render (see
+/// [`crate::adjust`]). Independent of `enhance.py`'s `--contrast`, which
+/// mixes CLAHE.
+///
+/// `auto` stores an *amount*, never the LUT: the table is a deterministic
+/// function of the photo ([`crate::adaint`]), so a job recomputes exactly
+/// what the preview showed, and "Apply to remaining" copying the amount
+/// gives every photo its own table rather than pasting one photo's onto
+/// another.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Adjustments {
@@ -147,6 +155,7 @@ pub struct Adjustments {
     pub saturation: f32,
     pub shadows: f32,
     pub highlights: f32,
+    pub auto: f32,
 }
 
 impl Adjustments {
@@ -248,8 +257,6 @@ pub struct Enhancement {
     /// SCUNet blend 0..=1; 0 skips denoising.
     pub denoise: f32,
     pub jpeg_repair: JpegRepair,
-    /// enhance.py's white balance + CLAHE tone pass.
-    pub auto_tone: bool,
     pub backend: SrBackend,
     /// 0..=1 blend of the SR result over the plain resize.
     pub sr_strength: f32,
@@ -267,7 +274,6 @@ impl Default for Enhancement {
         Self {
             denoise: 0.0,
             jpeg_repair: JpegRepair::Off,
-            auto_tone: false,
             backend: SrBackend::Off,
             sr_strength: 1.0,
             kandinsky: KandinskySettings::default(),
@@ -286,7 +292,6 @@ impl Enhancement {
         self.denoise > 0.0
             // Auto too: deciding whether a file needs repair is the worker's job.
             || self.jpeg_repair != JpegRepair::Off
-            || self.auto_tone
             || (self.backend != SrBackend::Off && self.sr_strength > 0.0)
             || self.faces
     }

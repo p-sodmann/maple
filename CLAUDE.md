@@ -860,6 +860,36 @@ single binary; the backend is fixed at compile time.
   partial file, `JobQueue::reconcile` marks an interrupted job saved only if
   its file exists, and a retry reuses the reserved name. **State is JSON in
   `config_dir()/exports/`**, not `settings.toml` (non-atomic, eats comments).
+  **Automatic tone is AdaInt, in Rust** (`maple_export::adaint`): the
+  released FiveK-sRGB checkpoint predicts a 33³ LUT on non-uniform vertices
+  from a 256×256 area-average of the photo; ~70 M MACs, so it runs in plain
+  Rust rather than through `ort`, which keeps `maple-export` free of it.
+  **The weights are fetched, not shipped**: the first click on Auto runs
+  `scripts/adaint/fetch_model.py` (`maple-ui/src/export/auto_model.rs`),
+  which downloads from a pinned commit, refuses any other SHA-256, reads
+  the `.pth` through an unpickler that resolves only the three names a
+  float state dict needs (a checkpoint is a pickle, and pickle can run
+  anything), and writes `config_dir()/models/adaint-fivek-srgb.bin`
+  atomically. Standard library only, so it needs no venv and runs from a
+  read-only app bundle (`Resources/adaint`). `adaint::installed` caches
+  only a successful load, so no restart; the preview draws without Auto
+  when the model is missing, an export **fails** instead. The model tests
+  are `#[ignore]`d — `cargo test -p maple-export -- --ignored` after
+  fetching (or with `MAPLE_ADAINT_MODEL`). Three rules.
+  The LUT reads the **whole oriented photo, never the crop**, so framing and
+  zoom cannot change it. `Adjustments::auto` stores an **amount, never the
+  table**: the table is a deterministic function of the photo, so a job
+  recomputes what the preview showed and "Apply to remaining" gives each
+  photo its own. And an `f32` decode is **quantised to 8 bits before
+  prediction** (`lut_for_rgba32f`), so the export sees the bytes the
+  preview's `to_rgb8` copy did — identical LUT, not a near one. Every render
+  path builds its `Prepared` through `render::prepare`; `Prepared::new`
+  alone silently ignores `auto`. The parity test checks each stage against
+  `scripts/adaint/adaint_ref.py` (fixture: `make_fixture.py`); `cargo run --release -p maple-export
+  --example autotone -- <photo> <out.png> [amount]` renders one photo, and
+  `scripts/adaint/compare.py` puts it beside `enhance.py`'s CLAHE
+  `auto_tone`, which Maple no longer sends to the worker (always
+  `--no-tone`; the CLI keeps it).
   **A photo's look outlives its session** (`maple_export::looks`,
   `exports/looks.json`): framing and adjustments, keyed by the display
   file's BLAKE3 — a rotation rewrites the file, and a crop stored as frame

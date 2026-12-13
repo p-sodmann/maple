@@ -3411,6 +3411,7 @@ dependencies = [
  "kamadak-exif",
  "libc",
  "maple-import",
+ "maple-state",
  "serde",
  "serde_json",
  "tempfile",

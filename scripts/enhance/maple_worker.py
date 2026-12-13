@@ -8,7 +8,7 @@ applies the manual adjustments between the two calls below, resizes alpha
 and encodes with its metadata policy. This worker runs only the steps that
 need enhance.py, through the same functions its CLI uses:
 
-    restore   FBCNN → SCUNet (fixed or adaptive) → automatic tone   (native size)
+    restore   FBCNN → SCUNet (fixed or adaptive)   (native size; no tone — Maple owns it)
     upscale   SR backend → frequency guard → strength blend → faces (target size)
 
 Protocol, version 1. One JSON object per line.
@@ -135,8 +135,10 @@ def args_for(opts: dict) -> "argparse.Namespace":  # noqa: F821
     denoise = float(opts.get("denoise", 0))
     argv += ["--no-denoise"] if denoise <= 0 else ["--denoise-strength", str(denoise)]
     argv += ["--jpeg"] if opts.get("jpeg") else ["--no-jpeg"]
-    if not opts.get("auto_tone"):
-        argv += ["--no-tone"]
+    # Tone belongs to Maple now (AdaInt, previewed live in the review
+    # window), so the worker never runs enhance.py's CLAHE tone pass; the
+    # CLI keeps it.
+    argv += ["--no-tone"]
     if opts.get("adaptive"):
         argv += ["--adaptive"]
     sr = float(opts.get("sr_strength", 1.0)) if backend != "off" else 0.0

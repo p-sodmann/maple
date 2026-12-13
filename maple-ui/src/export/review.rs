@@ -333,9 +333,32 @@ fn wire(r: &Rc<Review>) {
             2 => a.contrast = v,
             3 => a.saturation = v,
             4 => a.shadows = v,
-            _ => a.highlights = v,
+            5 => a.highlights = v,
+            _ => a.auto = v.clamp(0.0, 100.0),
         }
     }));
+    // A toggle: on at full strength, or off. The amount is then the slider's.
+    // The first time, the model is fetched; Auto turns on when it arrives,
+    // provided the user is still on the photo they clicked it for.
+    cb!(on_auto_clicked, |r| {
+        let on = session(|s| s.draft(r.ui.borrow().index).edits.adjustments.auto > 0.0).unwrap_or(false);
+        if on || maple_export::adaint::is_installed() {
+            edit(&r, |e| e.adjustments.auto = if on { 0.0 } else { 100.0 });
+        } else if !super::auto_model::fetching() {
+            let i = r.ui.borrow().index;
+            set_status(&r, "Downloading the Auto model (2.5 MB, once)…", false);
+            push(&r);
+            super::auto_model::fetch(move |res| {
+                let Some(r) = review() else { return };
+                match res {
+                    Ok(()) if r.ui.borrow().index == i => edit(&r, |e| e.adjustments.auto = 100.0),
+                    Ok(()) => set_status(&r, "Auto model installed: click Auto to use it.", false),
+                    Err(e) => set_status(&r, &e, true),
+                }
+                push(&r);
+            });
+        }
+    });
     cb!(on_reset_adjustments, |r| edit(&r, |e| e.adjustments = Default::default()));
 
     cb!(on_denoise_edited, |r, v: f32| edit(&r, |e| e.enhancement.denoise = (v / 100.0).clamp(0.0, 1.0)));
@@ -356,7 +379,6 @@ fn wire(r: &Rc<Review>) {
         2 => maple_export::JpegRepair::Always,
         _ => maple_export::JpegRepair::Off,
     }));
-    cb!(on_auto_tone_toggled, |r, v: bool| edit(&r, |e| e.enhancement.auto_tone = v));
     cb!(on_faces_toggled, |r, v: bool| edit(&r, |e| e.enhancement.faces = v));
     cb!(on_apply_to_remaining, |r| {
         let i = r.ui.borrow().index;
@@ -1133,6 +1155,7 @@ fn push(r: &Rc<Review>) {
     w.set_saturation(a.saturation);
     w.set_shadows(a.shadows);
     w.set_highlights(a.highlights);
+    w.set_auto_amount(a.auto);
 
     let en = e.enhancement;
     w.set_ai_available(super::ai_available());
@@ -1151,7 +1174,6 @@ fn push(r: &Rc<Review>) {
         maple_export::JpegRepair::Off => 1,
         maple_export::JpegRepair::Always => 2,
     });
-    w.set_auto_tone(en.auto_tone);
     w.set_faces(en.faces);
     w.set_backend_note(
         match en.backend {
