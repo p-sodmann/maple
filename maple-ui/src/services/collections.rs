@@ -6,58 +6,30 @@ use std::sync::{Arc, Mutex};
 
 use slint::SharedString;
 
-use maple_db::{lock_db, SearchQuery};
+use maple_db::lock_db;
 
 use crate::transforms::hex_to_color;
 use crate::{CollectionChip, CollectionEntry};
 
-/// Load all collection chips for the add-to-collection picker in the detail
-/// window. Returns an empty Vec on DB error.
-pub fn load_all_collections(db: &Arc<Mutex<maple_db::Database>>) -> Vec<CollectionChip> {
-    lock_db(db)
-        .all_collections()
-        .unwrap_or_default()
-        .iter()
-        .map(|c| CollectionChip {
-            id: c.id as i32,
-            name: c.name.clone().into(),
-            color: hex_to_color(&c.color),
-        })
-        .collect()
-}
-
-/// Flattened collection tree for the Collections page list + sidebar.
-pub fn load_entries(db: &Arc<Mutex<maple_db::Database>>) -> Vec<CollectionEntry> {
-    let colls = lock_db(db).all_collections().unwrap_or_default();
-    flatten_tree(&colls)
-}
-
-/// Detail-panel fields for one collection: name, color, image count, and
-/// its parent's name (empty string if top-level or parent lookup fails).
-pub struct CollectionDetail {
-    pub name: String,
-    pub color: slint::Color,
-    pub image_count: i32,
-    pub parent_name: String,
-}
-
-pub fn load_collection_detail(
-    db: &Arc<Mutex<maple_db::Database>>,
-    id: i32,
-) -> Option<CollectionDetail> {
-    let g = lock_db(db);
-    let c = g.collection_by_id(id as i64).ok().flatten()?;
-    let parent_name = c
-        .parent_id
-        .and_then(|pid| g.collection_by_id(pid).ok().flatten())
-        .map(|p| p.name)
-        .unwrap_or_default();
-    Some(CollectionDetail {
-        name: c.name,
+/// Load all collection chips for the detail-window picker.
+pub fn load_all_collections(db: &Mutex<maple_db::Database>) -> anyhow::Result<Vec<CollectionChip>> {
+    let rows = lock_db(db).all_collections()?;
+    Ok(rows.iter().map(|c| CollectionChip {
+        id: c.id as i32,
+        name: c.name.clone().into(),
         color: hex_to_color(&c.color),
-        image_count: c.image_count as i32,
-        parent_name,
-    })
+    }).collect())
+}
+
+/// One query feeds the gallery, sidebar, management tree and detail labels.
+pub struct CollectionSnapshot {
+    pub entries: Vec<CollectionEntry>,
+    pub gallery: Vec<maple_db::CollectionWithRep>,
+}
+
+pub fn load_entries(db: &Mutex<maple_db::Database>) -> anyhow::Result<CollectionSnapshot> {
+    let gallery = lock_db(db).all_collections_with_representatives()?;
+    Ok(CollectionSnapshot { entries: flatten_tree(&gallery), gallery })
 }
 
 /// Create a collection; `parent_id: None` for top-level. Returns `false` on
@@ -106,10 +78,54 @@ pub fn add_image_to_collection(
         tracing::warn!("add_image_to_collection {image_id} -> {collection_id}: {e}");
         return false;
     }
-    if let Err(e) = g.update_collection_representative(collection_id) {
-        tracing::warn!("update_collection_representative {collection_id}: {e}");
-    }
     true
+}
+
+/// What [`add_image_to_known_collection`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickAdd {
+    /// The image is now a member; carries the collection's current name.
+    Added(String),
+    /// It already was — nothing written, so no rev stamped and no cover
+    /// recomputed (the DB's `INSERT OR IGNORE` stamps before it ignores).
+    AlreadyMember(String),
+    /// The collection no longer exists (deleted here or by a sync pass), or
+    /// the write failed.
+    Gone,
+}
+
+/// Add one image to a collection the caller remembered rather than one the
+/// user just picked: the detail window's `c` key. Re-reads the collection so
+/// a rename shows up and a deletion is reported instead of tripping the FK.
+pub fn add_image_to_known_collection(
+    db: &Arc<Mutex<maple_db::Database>>,
+    collection_id: i64,
+    image_id: i64,
+) -> QuickAdd {
+    let (name, member) = {
+        let g = lock_db(db);
+        let name = match g.collection_by_id(collection_id) {
+            Ok(Some(c)) => c.name,
+            Ok(None) => return QuickAdd::Gone,
+            Err(e) => {
+                tracing::warn!("collection_by_id {collection_id}: {e}");
+                return QuickAdd::Gone;
+            }
+        };
+        let member = g
+            .collections_for_image(image_id)
+            .map(|cs| cs.iter().any(|c| c.id == collection_id))
+            .unwrap_or(false);
+        (name, member)
+    };
+    if member {
+        return QuickAdd::AlreadyMember(name);
+    }
+    if add_image_to_collection(db, collection_id, image_id) {
+        QuickAdd::Added(name)
+    } else {
+        QuickAdd::Gone
+    }
 }
 
 /// Remove one image from a collection and refresh its representative cover.
@@ -124,35 +140,24 @@ pub fn remove_image_from_collection(
         tracing::warn!("remove_image_from_collection {image_id} <- {collection_id}: {e}");
         return false;
     }
-    if let Err(e) = g.update_collection_representative(collection_id) {
-        tracing::warn!("update_collection_representative {collection_id}: {e}");
-    }
     true
 }
 
 /// Every image id currently in `collection_id`. Used to sync select-mode
 /// checkboxes to real membership when a sidebar dot becomes the "editing
 /// target" (see `grid::apply_membership`).
-pub fn member_ids(db: &Arc<Mutex<maple_db::Database>>, collection_id: i64) -> HashSet<i64> {
-    lock_db(db)
-        .search_images(&SearchQuery::default().with_collection(collection_id))
-        .map(|imgs| imgs.into_iter().map(|i| i.id).collect())
-        .unwrap_or_default()
-}
-
-/// Load every collection with its representative cover-image path (People-
-/// page equivalent for the Collections gallery).
-pub fn load_all_with_representatives(
-    db: &Arc<Mutex<maple_db::Database>>,
-) -> Vec<maple_db::CollectionWithRep> {
-    lock_db(db).all_collections_with_representatives().unwrap_or_default()
+pub fn member_ids(
+    db: &Mutex<maple_db::Database>,
+    collection_id: i64,
+) -> anyhow::Result<HashSet<i64>> {
+    lock_db(db).collection_member_ids(collection_id)
 }
 
 /// DFS-flatten the collection tree into a display list with depth info.
 ///
-/// `all_collections` returns rows sorted by name, so siblings within each
+/// `all_collections_with_representatives` returns rows sorted by name, so siblings within each
 /// parent level already arrive in alphabetical order.
-pub fn flatten_tree(colls: &[maple_db::Collection]) -> Vec<CollectionEntry> {
+fn flatten_tree(colls: &[maple_db::CollectionWithRep]) -> Vec<CollectionEntry> {
     // Map parent_id → indices of children (in the `colls` slice)
     let mut children: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut root_indices: Vec<usize> = Vec::new();
@@ -194,12 +199,13 @@ pub fn flatten_tree(colls: &[maple_db::Collection]) -> Vec<CollectionEntry> {
 mod tests {
     use super::*;
 
-    fn coll(id: i64, name: &str, parent_id: Option<i64>) -> maple_db::Collection {
-        maple_db::Collection {
+    fn coll(id: i64, name: &str, parent_id: Option<i64>) -> maple_db::CollectionWithRep {
+        maple_db::CollectionWithRep {
             id,
             name: name.into(),
             color: "#336699".into(),
-            created_at: 0,
+            image_id: None,
+            image_path: None,
             image_count: 0,
             parent_id,
         }
@@ -216,6 +222,26 @@ mod tests {
         assert_eq!(entries[0].depth, 0);
         assert_eq!(entries[1].depth, 1);
         assert_eq!(entries[1].parent_id, 2);
+    }
+
+    #[test]
+    fn quick_add_adds_once_then_reports_membership_then_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = dir.path().join("photo.jpg");
+        let db = maple_db::Database::open(&dir.path().join("library.db")).expect("open db");
+        db.insert_image_with_raw(&img, &[7u8; 32], 17, None).expect("seed image");
+        let image_id = db.image_id_for_path(&img).expect("query").expect("row");
+        let coll_id = db.create_collection("Trip", "#336699", None).expect("collection");
+        let db = Arc::new(Mutex::new(db));
+
+        assert_eq!(add_image_to_known_collection(&db, coll_id, image_id), QuickAdd::Added("Trip".into()));
+        assert_eq!(
+            add_image_to_known_collection(&db, coll_id, image_id),
+            QuickAdd::AlreadyMember("Trip".into())
+        );
+
+        lock_db(&db).delete_collection(coll_id).expect("delete");
+        assert_eq!(add_image_to_known_collection(&db, coll_id, image_id), QuickAdd::Gone);
     }
 
     #[test]

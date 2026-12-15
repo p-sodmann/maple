@@ -10,7 +10,7 @@
 // field.  Handled faces stay in the session, so going back still shows them.
 
 import { Theme } from "theme.slint";
-import { FlatButton } from "widgets.slint";
+import { FlatButton, RetryBanner } from "widgets.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { FacePersonSuggestion } from "detail.slint";
 
@@ -45,6 +45,8 @@ export component FaceTagWindow inherits Window {
     in property <string> status-text: "";
 
     // ── Callbacks ─────────────────────────────────────────────────────
+    in property <bool> read-failed: false;
+    callback retry;
     callback back;
     callback prev-face;
     callback next-face;
@@ -60,6 +62,11 @@ export component FaceTagWindow inherits Window {
 
     keys := FocusScope {
     key-pressed(event) => {
+        if root.read-failed {
+            if event.text == Key.Return { root.retry(); }
+            if event.text == Key.Escape { root.back(); }
+            return accept;
+        }
         if event.text == Key.Return {
             root.approve-face();
             return accept;
@@ -84,7 +91,20 @@ export component FaceTagWindow inherits Window {
         reject
     }
 
-    VerticalLayout {
+    if root.read-failed: VerticalLayout {
+        RetryBanner {
+            message: "Couldn’t load faces.";
+            retry => { root.retry(); }
+        }
+        HorizontalLayout {
+            padding: 8px;
+            alignment: start;
+            FlatButton { text: "← Back"; clicked => { root.back(); } }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if !root.read-failed: VerticalLayout {
         // ── Header ────────────────────────────────────────────────────
         Rectangle {
             height: 46px;

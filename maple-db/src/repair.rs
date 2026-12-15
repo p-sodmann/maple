@@ -131,15 +131,7 @@ impl Database {
         if ids.is_empty() {
             return Ok(0);
         }
-        self.tombstone("images", &ids)?;
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let mut delete = tx.prepare("DELETE FROM images WHERE id = ?1")?;
-            for id in &ids {
-                delete.execute(params![id])?;
-            }
-        }
-        tx.commit()?;
+        self.delete_synced("images", &ids)?;
         tracing::info!("repair: deleted {} staged-original row(s)", ids.len());
         Ok(ids.len())
     }
@@ -236,14 +228,8 @@ impl Database {
                 continue;
             };
 
-            if !split.ghosts.is_empty() {
-                self.tombstone("images", &split.ghosts)?;
-                for ghost in &split.ghosts {
-                    self.conn
-                        .execute("DELETE FROM images WHERE id = ?1", params![ghost])?;
-                    report.ghosts_deleted += 1;
-                }
-            }
+            self.delete_synced("images", &split.ghosts)?;
+            report.ghosts_deleted += split.ghosts.len();
 
             if split.raw.exists() {
                 if let Some(parent) = home.parent() {

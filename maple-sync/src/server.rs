@@ -736,10 +736,8 @@ fn blob_upload(
         // in" (see `crate::transfer`) by one notch: a paired peer can now
         // attach a companion to a photo whose row did not declare one. The
         // blast radius is unchanged — `row_wanting` still gates it to a row
-        // this library already replicated and is missing bytes for, and a
-        // companion's bytes were *already* unverifiable and taken on the
-        // pairing's word. An `images.raw_hash` column is what would close
-        // both, and that is a schema change.
+        // this library already replicated and is missing bytes for, and the
+        // bytes are checked below against `raw_hash` whenever one is known.
         let Some(ext) = ext else {
             return Err(reject_streamed(
                 request,
@@ -774,9 +772,26 @@ fn blob_upload(
     })?;
 
     if raw {
-        // Unverifiable — the schema hashes the display file, not its
-        // companion — so this one is taken on the pairing's word. See the
-        // `transfer` module docs.
+        // Checked against `images.raw_hash` when some device has hashed the
+        // companion. The body has been read in full, so this rejection is
+        // answered rather than hung up on, and `BadRequest` makes the sender
+        // skip this one file and keep the link.
+        match row.raw_hash {
+            Some(expected) if expected != written => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "those bytes do not hash to the companion this photo has",
+                ));
+            }
+            Some(_) => {}
+            // Nothing to check against yet, so taken on the pairing's word,
+            // and remembered so the next transfer of this companion is checked.
+            None => {
+                let db = lock(&ctx.db);
+                db.note_received_raw_hash(row.id, &written).map_err(internal)?;
+            }
+        }
         return encode(&UploadResponse {
             stored: false,
             path: None,

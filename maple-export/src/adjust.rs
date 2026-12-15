@@ -3,6 +3,9 @@
 //! Pixels are `f32` RGB in 0..=1, sRGB-encoded. The order is fixed and is
 //! the same everywhere:
 //!
+//! 0. automatic tone: the photo's AdaInt LUT ([`crate::adaint`]), mixed in
+//!    by `auto` percent, in sRGB — the space the network was trained in. It
+//!    comes first so every manual slider corrects *its* result;
 //! 1. linear light: brightness (exposure, ±1 EV), temperature (warm/cool
 //!    channel gains), saturation (around Rec. 709 luma);
 //! 2. sRGB: contrast (linear about mid-grey), then shadows and highlights
@@ -11,7 +14,16 @@
 //! A neutral slider is skipped outright, so all-neutral settings return the
 //! input bit for bit. Manual contrast is unrelated to `enhance.py`'s
 //! `--contrast`, which mixes in CLAHE local contrast.
+//!
+//! The LUT is not part of [`Adjustments`] — it is derived from the photo, so
+//! [`Prepared::new`] cannot know it. A caller whose adjustments have `auto`
+//! set supplies it with [`Prepared::with_lut`]; without one, `auto` is
+//! ignored, which is why every render path goes through
+//! [`crate::render::prepare`] instead of building a `Prepared` itself.
 
+use std::sync::Arc;
+
+use crate::adaint::Lut3d;
 use crate::settings::Adjustments;
 
 #[inline]
@@ -25,8 +37,13 @@ pub fn linear_to_srgb(v: f32) -> f32 {
 }
 
 /// Precomputed coefficients for one [`Adjustments`] value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Prepared {
+    /// The photo's LUT and how much of it to mix in (0..=1).
+    lut: Option<(Arc<Lut3d>, f32)>,
+    /// The manual sliders are all neutral.
+    manual_neutral: bool,
+    auto: f32,
     linear: bool,
     exposure: f32,
     gain_r: f32,
@@ -43,6 +60,9 @@ impl Prepared {
         let t = a.temperature / 100.0;
         let exposure = 2f32.powf(a.brightness / 100.0);
         Prepared {
+            lut: None,
+            manual_neutral: Adjustments { auto: 0.0, ..*a }.is_neutral(),
+            auto: a.auto.clamp(0.0, 100.0) / 100.0,
             linear: a.brightness != 0.0 || a.temperature != 0.0 || a.saturation != 0.0,
             exposure,
             gain_r: 1.0 + 0.25 * t,
@@ -54,8 +74,21 @@ impl Prepared {
             }),
             shadows: 0.14 * a.shadows / 100.0,
             highlights: 0.14 * a.highlights / 100.0,
-            neutral: a.is_neutral(),
+            neutral: Adjustments { auto: 0.0, ..*a }.is_neutral(),
         }
+    }
+
+    /// Supply the photo's LUT. Only takes effect when `auto` is non-zero, so
+    /// passing one for a photo with automatic tone off costs nothing.
+    pub fn with_lut(mut self, lut: Option<Arc<Lut3d>>) -> Self {
+        self.lut = lut.filter(|_| self.auto > 0.0).map(|l| (l, self.auto));
+        self.neutral = self.manual_neutral && self.lut.is_none();
+        self
+    }
+
+    /// Whether `auto` is set, i.e. whether a LUT is worth computing.
+    pub fn wants_lut(&self) -> bool {
+        self.auto > 0.0
     }
 
     pub fn is_neutral(&self) -> bool {
@@ -69,6 +102,12 @@ impl Prepared {
             return px;
         }
         let [mut r, mut g, mut b] = px;
+        if let Some((lut, k)) = &self.lut {
+            let o = lut.apply([r, g, b]);
+            r += (o[0] - r) * k;
+            g += (o[1] - g) * k;
+            b += (o[2] - b) * k;
+        }
         if self.linear {
             let (mut lr, mut lg, mut lb) = (srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b));
             lr *= self.exposure * self.gain_r;
@@ -196,7 +235,7 @@ mod tests {
 
     #[test]
     fn eight_bit_and_float_paths_agree() {
-        let a = Adjustments { temperature: 30.0, brightness: -20.0, contrast: 40.0, saturation: 25.0, shadows: 30.0, highlights: -30.0 };
+        let a = Adjustments { temperature: 30.0, brightness: -20.0, contrast: 40.0, saturation: 25.0, shadows: 30.0, highlights: -30.0, auto: 0.0 };
         let p = Prepared::new(&a);
         let mut d = ramp();
         p.apply_rgb8(&mut d, 3);
@@ -218,5 +257,28 @@ mod tests {
                 prev = v;
             }
         }
+    }
+
+    #[test]
+    fn auto_mixes_the_lut_by_its_amount_and_needs_one() {
+        // A LUT that inverts every channel.
+        let mut inv = Lut3d::identity();
+        for v in &mut inv.table {
+            *v = 1.0 - *v;
+        }
+        let inv = Arc::new(inv);
+        let px = [0.2f32, 0.5, 0.8];
+        let full = Prepared::new(&Adjustments { auto: 100.0, ..Default::default() }).with_lut(Some(inv.clone()));
+        let o = full.apply(px);
+        assert!((o[0] - 0.8).abs() < 1e-5 && (o[2] - 0.2).abs() < 1e-5);
+        let half = Prepared::new(&Adjustments { auto: 50.0, ..Default::default() }).with_lut(Some(inv.clone()));
+        assert!((half.apply(px)[0] - 0.5).abs() < 1e-5);
+        // Off: the LUT is dropped and the result is bit-exact.
+        let off = Prepared::new(&Adjustments::default()).with_lut(Some(inv));
+        assert!(off.is_neutral());
+        assert_eq!(off.apply(px), px);
+        // On without a LUT: nothing to mix, still neutral.
+        let none = Prepared::new(&Adjustments { auto: 100.0, ..Default::default() });
+        assert!(none.wants_lut() && none.is_neutral());
     }
 }

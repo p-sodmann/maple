@@ -7,9 +7,11 @@
 //! present (comprehensive capture, for the Detail window and search) as
 //! human-readable name/value pairs, stored in `image_exif_tags`.
 //!
-//! `spawn_metadata_filler` is called (a) once at library-open time and (b)
-//! after each scan/import batch that inserts new rows. It is safe to call
-//! repeatedly — it only processes records where `exif_extracted = 0`.
+//! `spawn_metadata_filler` starts one long-lived worker per library. It runs
+//! a pass at start and again whenever its [`Waker`](crate::worker::Waker) is
+//! woken, which the scanner and the import do after inserting rows. Wakes that
+//! arrive during a pass collapse into one more pass, so a burst of inserts
+//! never runs two fillers over the same rows.
 
 use std::fs::File;
 use std::io::{BufReader, Cursor};
@@ -19,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use exif::{Tag, Value};
 use maple_import::{is_raw_format, loadable_image_bytes};
 
+use crate::worker::{StopSignal, Wake, WorkerHandle};
 use crate::Database;
 
 // ── Data model ───────────────────────────────────────────────────
@@ -256,48 +259,70 @@ fn gps_decimal_degrees(exif: &exif::Exif, val_tag: Tag, ref_tag: Tag) -> Option<
 
 // ── Background worker ────────────────────────────────────────────
 
-/// Spawn a one-shot background thread that fills EXIF metadata for all
-/// library records where `filename IS NULL` (not yet processed).
+/// How often the filler looks for unprocessed rows when nobody wakes it.
+/// A backstop for rows inserted by something that does not wake it.
+const FILLER_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Spawn the library's metadata filler: fills EXIF metadata for every record
+/// not yet processed, then waits to be woken through
+/// [`WorkerHandle::waker`]. Run only one per database.
 ///
-/// Safe to call multiple times — only unprocessed records are touched.
-///
-/// `on_change` runs once at the end, and only if there was anything to fill.
-/// `taken_at` is what the date view groups and sorts by, so a batch that
-/// finishes without saying so leaves freshly imported photos sitting under
-/// the wrong day until something else reloads the grid.
-pub fn spawn_metadata_filler(db: Arc<Mutex<Database>>, on_change: Option<crate::LibraryChanged>) {
-    std::thread::Builder::new()
-        .name("maple-metadata-filler".into())
-        .spawn(move || {
-            let to_fill = crate::lock_db(&db).records_needing_metadata().unwrap_or_default();
+/// `on_change` runs at the end of each pass that filled anything. `taken_at`
+/// is what the date view groups and sorts by, so a pass that finishes without
+/// saying so leaves freshly imported photos sitting under the wrong day until
+/// something else reloads the grid.
+pub fn spawn_metadata_filler(
+    db: Arc<Mutex<Database>>,
+    on_change: Option<crate::LibraryChanged>,
+) -> std::io::Result<WorkerHandle> {
+    WorkerHandle::spawn("maple-metadata-filler", move |stop| loop {
+        if fill_pass(&db, &stop)
+            && let Some(hook) = &on_change
+        {
+            hook();
+        }
+        if stop.wait(FILLER_IDLE) == Wake::Stopped {
+            return;
+        }
+    })
+}
 
-            if to_fill.is_empty() {
-                return;
-            }
+/// Fill every record that needs metadata. Returns whether anything was filled.
+fn fill_pass(db: &Mutex<Database>, stop: &StopSignal) -> bool {
+    let to_fill = match crate::lock_db(db).records_needing_metadata() {
+        Ok(records) => records,
+        Err(e) => {
+            tracing::warn!("Metadata filler: cannot list records: {e}");
+            return false;
+        }
+    };
+    if to_fill.is_empty() {
+        return false;
+    }
 
-            tracing::info!("Metadata filler: {} records to process", to_fill.len());
-
-            for (id, path) in to_fill {
-                let meta = extract_metadata(&path);
-                let tags = extract_all_exif_tags(&path);
-                let guard = crate::lock_db(&db);
-                if let Err(e) = guard.update_metadata(id, &meta) {
-                    tracing::warn!("Metadata filler: failed for {}: {e}", path.display());
-                }
-                if let Err(e) = guard.replace_exif_tags(id, &tags) {
-                    tracing::warn!(
-                        "Metadata filler: failed to store EXIF tags for {}: {e}",
-                        path.display()
-                    );
-                }
-            }
-
-            tracing::info!("Metadata filler: done");
-            if let Some(hook) = on_change {
-                hook();
-            }
-        })
-        .ok();
+    tracing::info!("Metadata filler: {} records to process", to_fill.len());
+    let mut filled = false;
+    for (id, path) in to_fill {
+        if stop.is_requested() {
+            break;
+        }
+        // Read the file without holding the database.
+        let meta = extract_metadata(&path);
+        let tags = extract_all_exif_tags(&path);
+        let guard = crate::lock_db(db);
+        if let Err(e) = guard.update_metadata(id, &meta) {
+            tracing::warn!("Metadata filler: failed for {}: {e}", path.display());
+        }
+        if let Err(e) = guard.replace_exif_tags(id, &tags) {
+            tracing::warn!(
+                "Metadata filler: failed to store EXIF tags for {}: {e}",
+                path.display()
+            );
+        }
+        filled = true;
+    }
+    tracing::info!("Metadata filler: done");
+    filled
 }
 
 // ── Rotation ─────────────────────────────────────────────────────

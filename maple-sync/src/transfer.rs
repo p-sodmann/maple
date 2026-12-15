@@ -21,16 +21,16 @@
 //! stays a pure server, which is also what keeps a laptop that is asleep from
 //! being something the master has to handle.
 //!
-//! # What is verified, and what cannot be
+//! # What is verified
 //!
 //! A display file is content-addressed: the hash is in the URL, and both
 //! sides check the bytes against it before writing them into a library. A
-//! **companion raw is not** — the schema hashes the display file and has no
-//! column for a second digest, so `?raw=1` carries bytes nothing can check.
-//! They are accepted on the strength of the pairing alone, which is the same
-//! trust that already lets a peer push arbitrary metadata rows; the blast
-//! radius is one photo's companion. Giving `images` a `raw_hash` column would
-//! close it, and that is a schema change, not a transport one.
+//! companion raw is checked against `images.raw_hash`, which replicates with
+//! the row once a device holding the raw has hashed it. Before that,
+//! `?raw=1` bytes are accepted on the strength of the pairing alone (the same
+//! trust that already lets a peer push metadata rows; the blast radius is one
+//! photo's companion), and the receiver records their hash so the next
+//! transfer of that file is checked.
 //!
 //! # Nothing is placed until everything has arrived
 //!
@@ -251,7 +251,7 @@ fn download(
             return Ok(());
         }
         match fetch_one(client, key, layout, &row) {
-            Ok(true) => match commit(db, layout, &row) {
+            Ok(Some(received_raw)) => match commit(db, layout, &row, received_raw) {
                 Ok(()) => outcome.downloaded += 1,
                 Err(e) => {
                     tracing::error!("sync: could not file {}: {e}", row.filename);
@@ -259,7 +259,7 @@ fn download(
                     outcome.skipped += 1;
                 }
             },
-            Ok(false) => outcome.skipped += 1,
+            Ok(None) => outcome.skipped += 1,
             Err(failure) => {
                 layout.discard(&row.hash);
                 return Err(failure);
@@ -271,8 +271,10 @@ fn download(
 
 /// Fetch one photo, and its companion when it has one, into staging.
 ///
-/// `Ok(false)` is a photo this pass could not have: the master no longer
-/// holds it, or what it sent did not hash to what was asked for. Both are
+/// `Ok(Some(raw))` is a photo staged, with the hash of a companion that
+/// arrived when the row had no hash to check it against (`raw` is `None`
+/// otherwise). `Ok(None)` is a photo this pass could not have: the master no
+/// longer holds it, or what it sent did not hash to what was asked for. Both are
 /// per-photo and neither should stop the pass — a hash *mutates* on lossless
 /// rotation, so a servant legitimately asks for one the master has already
 /// replaced.
@@ -281,12 +283,12 @@ fn fetch_one(
     key: &PeerKey,
     layout: &LibraryLayout,
     row: &MissingOriginal,
-) -> Result<bool, SyncFailure> {
+) -> Result<Option<Option<[u8; 32]>>, SyncFailure> {
     let display = match client.blob_orig(key, &row.hash, false) {
         Ok(bytes) => bytes,
         Err(failure) if failure.code == Some(ErrorCode::NotFound) => {
             tracing::info!("sync: master no longer holds {}", row.filename);
-            return Ok(false);
+            return Ok(None);
         }
         Err(failure) => return Err(failure),
     };
@@ -297,12 +299,29 @@ fn fetch_one(
         // photograph this row names, and writing them into a library would
         // make the lie permanent.
         tracing::warn!("sync: {} did not match its hash, discarding", row.filename);
-        return Ok(false);
+        return Ok(None);
     }
 
+    let mut received_raw = None;
     if row.raw_filename.is_some() {
         match client.blob_orig(key, &row.hash, true) {
             Ok(bytes) => {
+                let got = maple_import::hash_bytes(&bytes);
+                match row.raw_hash {
+                    // Skip the whole photo rather than adopt it without its
+                    // companion: adopting clears `raw_path`, and the negative
+                    // would never be asked for again. A corrupted transfer is
+                    // retried next pass.
+                    Some(expected) if expected != got => {
+                        tracing::warn!(
+                            "sync: the companion of {} did not match its hash, discarding",
+                            row.filename
+                        );
+                        return Ok(None);
+                    }
+                    Some(_) => {}
+                    None => received_raw = Some(got),
+                }
                 stage(layout, &row.hash, true, &bytes).map_err(internal)?;
             }
             Err(failure) if failure.code == Some(ErrorCode::NotFound) => {
@@ -316,7 +335,7 @@ fn fetch_one(
     }
 
     stage(layout, &row.hash, false, &display).map_err(internal)?;
-    Ok(true)
+    Ok(Some(received_raw))
 }
 
 /// Move what was staged into the library and point the row at it, with the
@@ -326,6 +345,7 @@ fn commit(
     db: &Arc<Mutex<Database>>,
     layout: &LibraryLayout,
     row: &MissingOriginal,
+    received_raw: Option<[u8; 32]>,
 ) -> anyhow::Result<()> {
     let guard = lock(db);
     let staged_raw = layout.staged_path(&row.hash, true);
@@ -336,6 +356,11 @@ fn commit(
     let (placed, placed_raw) =
         layout.place(&layout.staged_path(&row.hash, false), &row.filename, companion)?;
     guard.adopt_original(row.id, &placed, placed_raw.as_deref())?;
+    // Accepted on the pairing's word; remembered so the next transfer of
+    // this companion, in either direction, is checked.
+    if let (Some(hash), Some(_)) = (received_raw, &placed_raw) {
+        guard.note_received_raw_hash(row.id, &hash)?;
+    }
     drop(guard);
     layout.discard(&row.hash);
     Ok(())

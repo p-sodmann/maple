@@ -85,11 +85,13 @@ impl Database {
         // Advance the local clock past everything we are about to see, so a
         // subsequent local edit is unambiguously *after* these changes even
         // if the peer's wall clock runs ahead of ours.
-        for row in &batch.rows {
-            self.observe_remote_rev(row.stamp().rev);
-        }
-        for t in &batch.tombstones {
-            self.observe_remote_rev(t.stamp.rev);
+        let latest = batch.rows.iter().map(|row| row.stamp().rev)
+            .chain(batch.aliases.iter().map(|a| a.stamp.rev))
+            .chain(batch.tombstones.iter().map(|t| t.stamp.rev))
+            .max();
+        if let Some(rev) = latest {
+            anyhow::ensure!(rev < i64::MAX - crate::sync_identity::CLOCK_RESERVATION, "peer revision exhausts sync clock");
+            self.observe_remote_rev(rev);
         }
 
         let tx = self.conn.unchecked_transaction()?;
@@ -115,27 +117,21 @@ impl Database {
             self.apply_tombstone(&t.entity, &t.guid, &t.stamp, &mut report)?;
         }
 
-        // Pass 2 — rows that depend on nothing.
-        for row in &batch.rows {
-            match row {
-                SyncRow::Image(_) | SyncRow::Stack(_) | SyncRow::Person(_)
-                | SyncRow::Collection(_) => self.apply_row(row, &mut ctx, &mut report)?,
-                _ => {}
+        // Apply independent rows before children. Only rows that won the
+        // stamp comparison may change links or invalidate derived values.
+        // Replaying a stale face must never undo a local reassignment.
+        let mut applied = Vec::new();
+        for children in [false, true] {
+            for row in &batch.rows {
+                let child = matches!(row, SyncRow::AiDescription(_) | SyncRow::FaceDetection(_)
+                    | SyncRow::CollectionImage(_) | SyncRow::ImageHolding(_));
+                if child == children && self.apply_row(row, &mut ctx, &mut report)? {
+                    applied.push(row);
+                }
             }
         }
-        // Pass 3 — rows that cannot exist without a parent.
-        for row in &batch.rows {
-            match row {
-                SyncRow::AiDescription(_) | SyncRow::FaceDetection(_)
-                | SyncRow::CollectionImage(_) => self.apply_row(row, &mut ctx, &mut report)?,
-                _ => {}
-            }
-        }
-        // Pass 4 — the links that would have been circular.
-        self.link_foreign_keys(batch, &mut ctx)?;
-        // Only now do face rows have their `person_id`, so the derived-value
-        // bookkeeping has to come after the links, not alongside the inserts.
-        self.note_touched(batch, &mut ctx, &mut report)?;
+        self.link_foreign_keys(&applied, &mut ctx)?;
+        self.note_touched(&applied, &mut ctx, &mut report)?;
 
         tx.commit()?;
 
@@ -173,6 +169,9 @@ impl Database {
             params![alias.alias, alias.guid, alias.stamp.rev, alias.stamp.rev_dev],
         )?;
 
+        // A replay can lose the upsert above. Use the actual winner, which
+        // may itself have lost a subsequent merge on a third device.
+        let winner = self.canonical_guid(&alias.alias)?;
         let lost: Option<i64> = self
             .conn
             .query_row(
@@ -181,13 +180,19 @@ impl Database {
                 |r| r.get(0),
             )
             .optional()?;
+        // A delete may have arrived under the retired identity before the
+        // alias did. Move it to the same key used by incoming image rows.
+        if let Some(deleted) = self.tombstone_stamp(&alias.alias)? {
+            self.conn.execute("DELETE FROM sync_tombstones WHERE guid = ?1", [&alias.alias])?;
+            self.apply_tombstone(&Entity::Image, &winner, &deleted, report)?;
+        }
         let Some(lost) = lost else { return Ok(()) };
 
         let kept: Option<i64> = self
             .conn
             .query_row(
                 "SELECT id FROM images WHERE guid = ?1",
-                params![alias.guid],
+                params![winner],
                 |r| r.get(0),
             )
             .optional()?;
@@ -198,16 +203,14 @@ impl Database {
             None => {
                 self.conn.execute(
                     "UPDATE images SET guid = ?1 WHERE id = ?2",
-                    params![alias.guid, lost],
+                    params![winner, lost],
                 )?;
-                // The renamed row now answers to a guid whose authoritative
-                // version lives on the peer, carrying a stamp that is already
-                // below the peer's watermark — so it will never be re-sent.
-                // A fresh stamp makes *this* row the one that propagates,
-                // which is what closes the loop.
-                self.restamp("images", lost)?;
+                // The alias already carries the identity change. Preserve
+                // the data stamp so a newer edit or delete still wins, even
+                // if it arrives on a later page.
             }
             Some(kept) if kept != lost => {
+                self.note_image_collections(lost, report)?;
                 // Both rows exist, so one has to go. Move its children across
                 // first — `OR IGNORE` drops any that would collide with an
                 // equivalent row already on the survivor (same description
@@ -216,6 +219,7 @@ impl Database {
                     ("ai_descriptions", "image_id"),
                     ("face_detections", "image_id"),
                     ("collection_images", "image_id"),
+                    ("image_holdings", "image_id"),
                 ] {
                     self.conn.execute(
                         &format!("UPDATE OR IGNORE {child} SET {fk} = ?1 WHERE {fk} = ?2"),
@@ -224,15 +228,31 @@ impl Database {
                 }
                 self.conn
                     .execute("DELETE FROM images WHERE id = ?1", params![lost])?;
-                self.restamp("images", kept)?;
                 report.unified += 1;
             }
             Some(_) => {}
+        }
+        // Conversely, a local winner may already have been deleted. A
+        // rename must not bring an older version back under that guid.
+        if let Some(deleted) = self.tombstone_stamp(&winner)? {
+            self.apply_tombstone(&Entity::Image, &winner, &deleted, report)?;
         }
         Ok(())
     }
 
     // ── Tombstones ───────────────────────────────────────────────
+
+    /// Cascades and alias merges can remove or reassign a membership before
+    /// its own tombstone arrives. Capture its parent while the link exists.
+    fn note_image_collections(&self, image_id: i64, report: &mut ApplyReport) -> anyhow::Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT collection_id FROM collection_images WHERE image_id = ?1",
+        )?;
+        for id in stmt.query_map([image_id], |row| row.get::<_, i64>(0))? {
+            report.touched_collections.push(id?);
+        }
+        Ok(())
+    }
 
     fn apply_tombstone(
         &self,
@@ -242,6 +262,13 @@ impl Database {
         report: &mut ApplyReport,
     ) -> anyhow::Result<()> {
         let table = entity.table();
+        let canonical;
+        let guid = if *entity == Entity::Image {
+            canonical = self.canonical_guid(guid)?;
+            canonical.as_str()
+        } else {
+            guid
+        };
 
         if let Some((id, local)) = self.row_stamp(table, guid)? {
             if local > *stamp {
@@ -254,6 +281,18 @@ impl Database {
                 return Ok(());
             }
 
+            if *entity == Entity::Image {
+                self.note_image_collections(id, report)?;
+                // A parent delete may be delivered before the individual
+                // face tombstones. Save the people before the cascade.
+                let mut people = self.conn.prepare_cached(
+                    "SELECT DISTINCT person_id FROM face_detections
+                     WHERE image_id = ?1 AND person_id IS NOT NULL",
+                )?;
+                for person in people.query_map([id], |r| r.get::<_, i64>(0))? {
+                    report.touched_persons.push(person?);
+                }
+            }
             if *entity == Entity::CollectionImage {
                 if let Some(cid) = self.parent_of(table, id, "collection_id")? {
                     report.touched_collections.push(cid);
@@ -297,7 +336,19 @@ impl Database {
         row: &SyncRow,
         ctx: &mut ApplyCtx,
         report: &mut ApplyReport,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        // Use the same identity for the delete check, lookup and insertion.
+        // Otherwise an old version under a retired guid can resurrect a
+        // deleted photo even when its surviving guid has a newer tombstone.
+        let normalized;
+        let mut row = row;
+        if let SyncRow::Image(image) = row {
+            let guid = self.canonical_guid(&image.guid)?;
+            if guid != image.guid {
+                normalized = SyncRow::Image(super::wire::ImageRow { guid, ..image.clone() });
+                row = &normalized;
+            }
+        }
         let table = row.entity().table();
         let guid = row.guid();
         let stamp = row.stamp();
@@ -306,7 +357,7 @@ impl Database {
         if let Some(t) = self.tombstone_stamp(guid)? {
             if t >= *stamp {
                 report.stale += 1;
-                return Ok(());
+                return Ok(false);
             }
             // The row is *newer* than the delete, so it is being resurrected
             // and the tombstone is spent. Leaving it behind is not cosmetic:
@@ -319,6 +370,17 @@ impl Database {
         }
 
         let mut existing = self.row_stamp(table, guid)?;
+        // A unique name or (parent, key) can identify a row independently
+        // created on both devices. Compare stamps before adopting a peer's
+        // guid, just as we do for a direct guid match. Backfilled parents
+        // are especially likely to be older than an existing local edit.
+        let mut adopt_guid = false;
+        if existing.is_none() {
+            if let Some(id) = self.natural_match(row, ctx)? {
+                existing = self.stamp_by_id(table, id)?.map(|s| (id, s));
+                adopt_guid = true;
+            }
+        }
         let mut merged = false;
 
         // Two devices that imported the same file independently minted
@@ -390,7 +452,7 @@ impl Database {
                 if merged {
                     self.restamp(table, id)?;
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -403,6 +465,22 @@ impl Database {
                         report.touched_persons.push(pid);
                     }
                 }
+                if adopt_guid {
+                    self.conn.execute(
+                        &format!("UPDATE {table} SET guid = ?1 WHERE id = ?2"),
+                        params![guid, id],
+                    )?;
+                }
+                // A newer row without a raw hash keeps the one known here
+                // (`COALESCE` in `update_row`). That local value is now news
+                // to the sender, so it goes back under a fresh stamp, or the
+                // two devices would stay one column apart forever.
+                if let SyncRow::Image(img) = row
+                    && img.raw_hash.is_none()
+                    && self.has_raw_hash(id)?
+                {
+                    merged = true;
+                }
                 self.update_row(row, id)?;
                 report.updated += 1;
                 id
@@ -414,7 +492,7 @@ impl Database {
                 }
                 None => {
                     report.deferred += 1;
-                    return Ok(());
+                    return Ok(false);
                 }
             },
         };
@@ -425,7 +503,7 @@ impl Database {
         if merged {
             self.restamp(table, id)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Record which persons/collections need their derived columns refreshed.
@@ -435,11 +513,11 @@ impl Database {
     /// see `NULL` and silently report nothing to recompute.
     fn note_touched(
         &self,
-        batch: &SyncBatch,
+        applied: &[&SyncRow],
         ctx: &mut ApplyCtx,
         report: &mut ApplyReport,
     ) -> anyhow::Result<()> {
-        for row in &batch.rows {
+        for &row in applied {
             let (table, column, guid) = match row {
                 SyncRow::CollectionImage(r) => {
                     ("collection_images", "collection_id", &r.guid)
@@ -487,12 +565,14 @@ impl Database {
                          model = ?5, lens = ?6, focal_length = ?7, aperture = ?8,
                          iso = ?9, width = ?10, height = ?11,
                          raw_path = CASE WHEN locality = 'remote' THEN ?12 ELSE raw_path END,
+                         raw_hash = COALESCE(?16, raw_hash),
                          exif_extracted = 1, rev = ?13, rev_dev = ?14
                      WHERE id = ?15",
                     params![
                         r.hash.as_slice(), r.orientation, r.taken_at, r.make, r.model,
                         r.lens, r.focal_length, r.aperture, r.iso, r.width, r.height,
-                        r.origin_raw_path, r.stamp.rev, r.stamp.rev_dev, id
+                        r.origin_raw_path, r.stamp.rev, r.stamp.rev_dev, id,
+                        r.raw_hash.as_ref().map(|h| h.as_slice())
                     ],
                 )?;
             }
@@ -540,12 +620,54 @@ impl Database {
                     params![r.added_at, r.stamp.rev, r.stamp.rev_dev, id],
                 )?;
             }
+            SyncRow::ImageHolding(r) => {
+                // `device_id` is part of the row's natural key and never
+                // changes; only the state and its time move.
+                self.conn.execute(
+                    "UPDATE image_holdings SET state = ?1, changed_at = ?2, rev = ?3, rev_dev = ?4
+                     WHERE id = ?5",
+                    params![r.state.as_str(), r.changed_at, r.stamp.rev, r.stamp.rev_dev, id],
+                )?;
+            }
         }
         Ok(())
     }
 
-    /// Insert a received row. `Ok(None)` means a mandatory parent is missing,
-    /// so the row should be retried on a later sync.
+    /// Resolve a unique local key when an independent insert minted a different guid.
+    fn natural_match(&self, row: &SyncRow, ctx: &mut ApplyCtx) -> anyhow::Result<Option<i64>> {
+        match row {
+            SyncRow::Person(r) => self.person_id_by_name(&r.name),
+            SyncRow::Collection(r) => self.collection_id_by_name(&r.name),
+            SyncRow::AiDescription(r) => {
+                let image = self.resolve(ctx, "images", &r.image_guid)?;
+                Ok(self.conn.query_row(
+                    "SELECT id FROM ai_descriptions WHERE image_id = ?1 AND model_id = ?2",
+                    params![image, r.model_id], |r| r.get(0),
+                ).optional()?)
+            }
+            SyncRow::CollectionImage(r) => {
+                let collection = self.resolve(ctx, "collections", &r.collection_guid)?;
+                let image = self.resolve(ctx, "images", &r.image_guid)?;
+                Ok(self.conn.query_row(
+                    "SELECT id FROM collection_images WHERE collection_id = ?1 AND image_id = ?2",
+                    params![collection, image], |r| r.get(0),
+                ).optional()?)
+            }
+            // A holding is identified by its photo and device. Two guids for
+            // one pair arise when an alias merge folds two photos together;
+            // the survivor keeps whichever holding was already there.
+            SyncRow::ImageHolding(r) => {
+                let image = self.resolve(ctx, "images", &r.image_guid)?;
+                Ok(self.conn.query_row(
+                    "SELECT id FROM image_holdings WHERE image_id = ?1 AND device_id = ?2",
+                    params![image, r.device_id], |r| r.get(0),
+                ).optional()?)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A missing mandatory parent defers the insert to a later sync.
     fn insert_row(&self, row: &SyncRow, ctx: &mut ApplyCtx) -> anyhow::Result<Option<i64>> {
         match row {
             SyncRow::Image(r) => {
@@ -581,14 +703,15 @@ impl Database {
                          (path, hash, file_size, added_at, status, filename, taken_at,
                           make, model, lens, focal_length, aperture, iso, width, height,
                           orientation, exif_extracted, guid, rev, rev_dev,
-                          locality, origin_device, raw_path)
+                          locality, origin_device, raw_path, raw_hash)
                      VALUES (?1, ?2, ?3, ?4, 'present', ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                             ?12, ?13, ?14, ?15, 1, ?16, ?17, ?18, 'remote', ?19, ?20)",
+                             ?12, ?13, ?14, ?15, 1, ?16, ?17, ?18, 'remote', ?19, ?20, ?21)",
                     params![
                         path, r.hash.as_slice(), r.file_size, now_secs(), name, r.taken_at,
                         r.make, r.model, r.lens, r.focal_length, r.aperture, r.iso,
                         r.width, r.height, r.orientation, r.guid, r.stamp.rev, r.stamp.rev_dev,
-                        ctx.origin_device, r.origin_raw_path
+                        ctx.origin_device, r.origin_raw_path,
+                        r.raw_hash.as_ref().map(|h| h.as_slice())
                     ],
                 )?;
             }
@@ -599,17 +722,6 @@ impl Database {
                 )?;
             }
             SyncRow::Person(r) => {
-                // `persons.name` is UNIQUE: if both devices independently
-                // named someone "Ada", adopt the local row rather than
-                // failing the whole batch on a constraint violation.
-                if let Some(id) = self.person_id_by_name(&r.name)? {
-                    self.conn.execute(
-                        "UPDATE persons SET guid = ?1, created_at = ?2, rev = ?3, rev_dev = ?4
-                         WHERE id = ?5",
-                        params![r.guid, r.created_at, r.stamp.rev, r.stamp.rev_dev, id],
-                    )?;
-                    return Ok(Some(id));
-                }
                 self.conn.execute(
                     "INSERT INTO persons (name, created_at, guid, rev, rev_dev)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -617,14 +729,6 @@ impl Database {
                 )?;
             }
             SyncRow::Collection(r) => {
-                if let Some(id) = self.collection_id_by_name(&r.name)? {
-                    self.conn.execute(
-                        "UPDATE collections SET guid = ?1, color = ?2, created_at = ?3,
-                             rev = ?4, rev_dev = ?5 WHERE id = ?6",
-                        params![r.guid, r.color, r.created_at, r.stamp.rev, r.stamp.rev_dev, id],
-                    )?;
-                    return Ok(Some(id));
-                }
                 self.conn.execute(
                     "INSERT INTO collections (name, color, created_at, guid, rev, rev_dev)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -638,13 +742,7 @@ impl Database {
                 self.conn.execute(
                     "INSERT INTO ai_descriptions
                          (image_id, model_id, description, created_at, guid, rev, rev_dev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(image_id, model_id) DO UPDATE SET
-                         description = excluded.description,
-                         created_at  = excluded.created_at,
-                         guid        = excluded.guid,
-                         rev         = excluded.rev,
-                         rev_dev     = excluded.rev_dev",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![image_id, r.model_id, r.description, r.created_at,
                             r.guid, r.stamp.rev, r.stamp.rev_dev],
                 )?;
@@ -673,13 +771,20 @@ impl Database {
                 self.conn.execute(
                     "INSERT INTO collection_images
                          (collection_id, image_id, added_at, guid, rev, rev_dev)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(collection_id, image_id) DO UPDATE SET
-                         added_at = excluded.added_at,
-                         guid     = excluded.guid,
-                         rev      = excluded.rev,
-                         rev_dev  = excluded.rev_dev",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![collection_id, image_id, r.added_at,
+                            r.guid, r.stamp.rev, r.stamp.rev_dev],
+                )?;
+            }
+            SyncRow::ImageHolding(r) => {
+                let Some(image_id) = self.resolve(ctx, "images", &r.image_guid)? else {
+                    return Ok(None);
+                };
+                self.conn.execute(
+                    "INSERT INTO image_holdings
+                         (image_id, device_id, state, changed_at, guid, rev, rev_dev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![image_id, r.device_id, r.state.as_str(), r.changed_at,
                             r.guid, r.stamp.rev, r.stamp.rev_dev],
                 )?;
             }
@@ -689,8 +794,8 @@ impl Database {
 
     // ── Pass 4: nullable foreign keys ────────────────────────────
 
-    fn link_foreign_keys(&self, batch: &SyncBatch, ctx: &mut ApplyCtx) -> anyhow::Result<()> {
-        for row in &batch.rows {
+    fn link_foreign_keys(&self, applied: &[&SyncRow], ctx: &mut ApplyCtx) -> anyhow::Result<()> {
+        for &row in applied {
             match row {
                 SyncRow::Image(r) => {
                     self.link(ctx, "images", &r.guid, "stack_id", "stacks", r.stack_guid.as_deref())?
@@ -755,37 +860,16 @@ impl Database {
         if let Some(id) = ctx.guid_to_id.get(guid) {
             return Ok(Some(*id));
         }
-        let mut id: Option<i64> = self
-            .conn
-            .query_row(
-                &format!("SELECT id FROM {table} WHERE guid = ?1"),
-                params![guid],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        // The guid may have lost an identity reconciliation; follow the
-        // alias rather than treating the reference as dangling.
-        if id.is_none() {
-            let alias: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT guid FROM sync_guid_aliases WHERE alias = ?1",
-                    params![guid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(alias) = alias {
-                id = self
-                    .conn
-                    .query_row(
-                        &format!("SELECT id FROM {table} WHERE guid = ?1"),
-                        params![alias],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-            }
-        }
+        let target = if table == "images" {
+            self.canonical_guid(guid)?
+        } else {
+            guid.to_owned()
+        };
+        let id: Option<i64> = self.conn.query_row(
+            &format!("SELECT id FROM {table} WHERE guid = ?1"),
+            params![target],
+            |r| r.get(0),
+        ).optional()?;
 
         if let Some(id) = id {
             ctx.guid_to_id.insert(guid.to_owned(), id);
@@ -794,11 +878,6 @@ impl Database {
     }
 
     fn row_stamp(&self, table: &str, guid: &str) -> anyhow::Result<Option<(i64, Stamp)>> {
-        // Follow an alias before concluding the row is new. Skipping this
-        // would insert a duplicate whenever a row arrives under a guid that
-        // lost reconciliation *and* content-hash matching cannot save us —
-        // an image edited since the merge no longer hashes the same.
-        let guid = self.canonical_guid(guid)?;
         let row: Option<(i64, i64, Option<String>)> = self
             .conn
             .query_row(
@@ -825,20 +904,19 @@ impl Database {
         Ok(())
     }
 
-    /// The guid actually in use for `guid`, following one alias hop.
-    ///
-    /// Aliases are written pointing at the winner, never chained onto another
-    /// alias, so a single hop is always enough.
+    /// Independent imports on three devices can merge C → B and then B → A.
+    /// A cycle cannot name a winner, so reject the batch transactionally.
     fn canonical_guid(&self, guid: &str) -> anyhow::Result<String> {
-        let alias: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT guid FROM sync_guid_aliases WHERE alias = ?1",
-                params![guid],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(alias.unwrap_or_else(|| guid.to_owned()))
+        let mut query = self.conn.prepare_cached(
+            "SELECT guid FROM sync_guid_aliases WHERE alias = ?1",
+        )?;
+        let mut current = guid.to_owned();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(next) = query.query_row([&current], |r| r.get::<_, String>(0)).optional()? {
+            anyhow::ensure!(seen.insert(current), "cycle in image aliases for {guid}");
+            current = next;
+        }
+        Ok(current)
     }
 
     fn stamp_by_id(&self, table: &str, id: i64) -> anyhow::Result<Option<Stamp>> {
@@ -873,8 +951,7 @@ impl Database {
             .prepare("SELECT id FROM images WHERE hash = ?1 ORDER BY id LIMIT 2")?;
         let ids: Vec<i64> = stmt
             .query_map(params![hash.as_slice()], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(match ids.len() {
             1 => Some(ids[0]),
             _ => None,
@@ -908,6 +985,14 @@ impl Database {
             |r| r.get(0),
         )?;
         Ok(n == 0)
+    }
+
+    fn has_raw_hash(&self, image_id: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT raw_hash IS NOT NULL FROM images WHERE id = ?1",
+            params![image_id],
+            |r| r.get(0),
+        )?)
     }
 
     fn parent_of(&self, table: &str, id: i64, column: &str) -> anyhow::Result<Option<i64>> {

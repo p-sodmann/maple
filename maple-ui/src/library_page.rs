@@ -52,28 +52,41 @@ pub fn wire_grid(window: &AppWindow, ctx: &AppCtx) {
     // count comes from a COUNT query rather than from the item model.
     ctx.grid.on_total_count({
         let w = ctx.window.clone();
-        let db = ctx.db.clone();
-        move |total| {
+        move |result| {
             let Some(win) = w.upgrade() else { return };
-            win.set_library_total_count(total.map_or(-1, |n| n as i32));
-            // How many rows this device lists but cannot open. Recomputed
-            // here rather than once at startup because it is not static: a
-            // sync pass adds rows, and an upload from a servant removes them.
-            // Riding the count query that already runs per load keeps it to
-            // one extra `COUNT(*)` per page-zero load and needs no second
-            // notification path.
-            let remote: i64 = maple_db::lock_db(&db)
-                .remote_original_counts()
-                .unwrap_or_default()
-                .iter()
-                .map(|(_, n)| n)
-                .sum();
+            win.set_library_read_failed(result.is_err());
+            let counts = match result {
+                Ok(Some(counts)) => counts,
+                Ok(None) => {
+                    // A new query has started. The remote badge is library-wide.
+                    win.set_library_total_count(-1);
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to read library listing: {err:#}");
+                    return;
+                }
+            };
+            win.set_library_total_count(counts.total.map_or(-1, |n| n as i32));
+            let remote = match counts.remote {
+                Ok(remote) => remote,
+                Err(err) => {
+                    tracing::warn!("Failed to read remote photo counts: {err:#}");
+                    return;
+                }
+            };
             // Deliberately not reset when it reaches zero: the toggle simply
             // stops being drawn, the filter is a no-op with nothing to hide,
             // and if a later sync pass brings remote rows back the button
             // returns still checked — which is what the user last asked for.
-            win.set_remote_count(remote as i32);
+            win.set_remote_count(remote.remote as i32);
+            win.set_lost_count(remote.lost as i32);
         }
+    });
+
+    window.on_library_retry({
+        let grid = ctx.grid.clone();
+        move || grid.refresh()
     });
 
     // Endless scrolling: the grid view reports how many items the viewport
@@ -103,6 +116,7 @@ pub fn wire_navigation(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(SharedString::new());
                 win.set_library_active_collection_id(-1);
+                win.set_library_membership_retry_id(-1);
                 win.set_library_collection_view_id(-1);
             }
         }
@@ -121,6 +135,7 @@ pub fn wire_navigation(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(SharedString::new());
                 win.set_library_active_collection_id(-1);
+                win.set_library_membership_retry_id(-1);
                 win.set_library_collection_view_id(-1);
             }
         }
@@ -141,6 +156,7 @@ pub fn wire_navigation(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(SharedString::new());
                 win.set_library_active_collection_id(-1);
+                win.set_library_membership_retry_id(-1);
                 win.set_library_collection_view_id(-1);
             }
             let timer = Timer::default();
@@ -197,23 +213,19 @@ pub fn wire_mass_select(window: &AppWindow, ctx: &AppCtx) {
             win.set_library_select_mode(on);
             if on {
                 win.set_page(crate::Page::Library);
-                let n = match select_target.get() {
-                    Some(id) => {
-                        let member_ids = services::collections::member_ids(&db, id);
-                        grid.apply_membership(&member_ids)
-                    }
-                    None => grid.selected_ids().len() as i32,
-                };
-                win.set_library_selected_count(n);
+                match select_target.get() {
+                    Some(id) => win.invoke_collections_set_select_target(id as i32),
+                    None => win.set_library_selected_count(grid.selected_ids().len() as i32),
+                }
             } else {
                 grid.clear_selection();
                 select_target.set(None);
                 win.set_library_selected_count(0);
                 win.set_library_active_collection_id(-1);
+                win.set_library_membership_retry_id(-1);
                 // Batch-refresh sidebar counts + gallery covers now that the
                 // session's incremental add/removes (each already committed
                 // live, see apply_marquee) are done.
-                collections_page::reload(&win, &db);
                 collections_page::load_gallery(&win, &db, &cache, thumb_quality, &coll_crop_cache);
             }
         }
@@ -228,6 +240,9 @@ pub fn wire_mass_select(window: &AppWindow, ctx: &AppCtx) {
         let thumb_quality = ctx.thumb_quality;
         let w = ctx.window.clone();
         move |base, count, x0, y0, x1, y1, columns| {
+            if w.upgrade().is_none_or(|win| win.get_library_membership_retry_id() >= 0) {
+                return;
+            }
             let target = select_target.get();
             let n = grid.apply_marquee(base, count, (x0, y0, x1, y1), columns, target);
             if let Some(win) = w.upgrade() {
@@ -235,7 +250,6 @@ pub fn wire_mass_select(window: &AppWindow, ctx: &AppCtx) {
                 // Live-refresh the sidebar dot's count + gallery card cover
                 // right after each add/remove, not just on toggle-off.
                 if target.is_some() {
-                    collections_page::reload(&win, &db);
                     collections_page::load_gallery(&win, &db, &cache, thumb_quality, &coll_crop_cache);
                 }
             }
@@ -252,13 +266,22 @@ pub fn wire_mass_select(window: &AppWindow, ctx: &AppCtx) {
         let select_target = ctx.select_target.clone();
         let w = ctx.window.clone();
         move |collection_id| {
-            let collection_id = collection_id as i64;
-            let member_ids = services::collections::member_ids(&db, collection_id);
-            let n = grid.apply_membership(&member_ids);
-            select_target.set(Some(collection_id));
-            if let Some(win) = w.upgrade() {
-                win.set_library_selected_count(n);
-                win.set_library_active_collection_id(collection_id as i32);
+            let Some(win) = w.upgrade() else { return };
+            let id = collection_id as i64;
+            match services::collections::member_ids(&db, id) {
+                Ok(members) => {
+                    let n = grid.apply_membership(&members);
+                    select_target.set(Some(id));
+                    win.set_library_selected_count(n);
+                    win.set_library_active_collection_id(collection_id);
+                    win.set_library_membership_retry_id(-1);
+                }
+                Err(err) => {
+                    // Preserve existing checks. Never edit the previous collection
+                    // while the user is waiting to switch to a new one.
+                    tracing::warn!("Failed to read collection {id} membership: {err:#}");
+                    win.set_library_membership_retry_id(collection_id);
+                }
             }
         }
     });

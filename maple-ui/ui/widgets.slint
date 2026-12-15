@@ -3,6 +3,58 @@
 import { Theme } from "theme.slint";
 import { LineEdit } from "std-widgets.slint";
 
+export component TopBarButton inherits Rectangle {
+    in property <string> label;
+    // Subtle = status-like (queue indicator); otherwise an accent outline.
+    in property <bool> subtle: false;
+    callback clicked;
+
+    height: 38px;
+    border-radius: Theme.radius-btn;
+    background: ta.has-hover ? (root.subtle ? Theme.field : Theme.accent-tint) : transparent;
+    border-width: 1px;
+    border-color: root.subtle ? Theme.border : Theme.accent;
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.label;
+            color: root.subtle ? Theme.ink-2 : Theme.accent-text;
+            font-size: 13.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component RetryBanner inherits Rectangle {
+    in property <string> message;
+    callback retry;
+
+    height: 50px;
+    background: Theme.accent-tint;
+    HorizontalLayout {
+        padding: 6px;
+        padding-left: Theme.content-pad;
+        padding-right: Theme.content-pad;
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            color: Theme.ink;
+            text: root.message;
+        }
+        TopBarButton {
+            label: "Retry";
+            clicked => { root.retry(); }
+        }
+    }
+}
+
 // Full-width rounded "pill" action button.
 export component PillButton inherits Rectangle {
     in property <string> text;

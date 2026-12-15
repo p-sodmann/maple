@@ -6,14 +6,20 @@
 //! database, marking records as `missing` when the file is deleted and
 //! re-marking them `present` when it reappears.
 
+mod descriptions;
 mod embedding;
+mod holdings;
+mod import_retry;
+mod listing;
+mod move_journal;
+mod raw_hashes;
 mod repair;
 #[cfg(test)]
 mod listing_bench;
 mod scanner;
 mod schema;
 mod semantic_db;
-mod session_dino;
+mod stacks;
 pub mod sync;
 mod sync_identity;
 mod sync_peers;
@@ -26,24 +32,28 @@ pub mod face_detector;
 pub mod faces;
 pub mod hasher;
 pub mod metadata;
-pub mod models;
+/// ONNX inference lives in `maple-embed`; re-exported under its old path.
+pub use maple_embed as models;
 pub mod query;
 pub mod semantic;
 pub mod stacker;
 
 pub use ai::{spawn_ai_tagger, AiDescriber, AiTagger, LmStudioDescriber};
 pub use metadata::rotate_image_file;
+pub use move_journal::{restructure_library, MoveReport};
 pub use collections::{Collection, CollectionWithRep};
-pub use hasher::{load_onnx_embedder, spawn_hasher};
+pub use hasher::spawn_hasher;
+pub use maple_embed::load_image_embedder as load_onnx_embedder;
 pub use stacker::{cluster_embeddings, update_stacks};
-pub use session_dino::DinoEngine;
+pub use maple_embed::DinoEngine;
 pub use face_detector::{spawn_face_tagger, DetectedFace, FaceDetector, FaceTagger};
 pub use faces::{best_person_match, best_person_matches, cosine_similarity, FaceDetection, Person, PersonWithRep};
 pub use metadata::{extract_all_exif_tags, extract_metadata, spawn_metadata_filler, ImageMetadata};
-use query::Filters;
 pub use query::{SearchOrder, SearchQuery};
 pub use repair::{RepairReport, SplitCompanion, StagedRow};
-pub use scanner::{set_scanner_paused, LibraryChanged, LibraryScanner};
+pub use scanner::{with_library_paths, LibraryChanged, LibraryScanner};
+pub use holdings::{HoldingsReport, RemoteCounts};
+pub use raw_hashes::spawn_raw_hasher;
 pub use schema::SYNCED_TABLES;
 pub use sync::{ApplyReport, MissingOriginal, SyncBatch, SyncRow, Tombstone};
 pub use sync_identity::SyncIdentity;
@@ -53,7 +63,6 @@ pub use semantic::{spawn_sentence_embedder, split_sentences, SemanticEncoder, Se
 
 use path_slash::{PathBufExt as _, PathExt as _};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -227,6 +236,9 @@ pub struct LibraryImage {
     /// Device id this row arrived from, for a `Remote` row. `None` for
     /// anything this installation imported itself.
     pub origin_device: Option<String>,
+    /// A relayed photo whose every known holder has reported its file
+    /// missing, so no device can supply it (`image_holdings`, V22).
+    pub lost: bool,
 }
 
 // ── Database ─────────────────────────────────────────────────────
@@ -244,22 +256,22 @@ fn cascade_children(parent: &str) -> &'static [(&'static str, &'static str)] {
             ("ai_descriptions", "image_id"),
             ("face_detections", "image_id"),
             ("collection_images", "image_id"),
+            ("image_holdings", "image_id"),
         ],
         "collections" => &[("collection_images", "collection_id")],
         _ => &[],
     }
 }
 
-/// `(image_id, path, content_hash)` — returned by [`Database::images_without_hash`].
-type ImageHashCandidate = (i64, PathBuf, Option<[u8; 32]>);
-/// `(image_id, hash_blob, stack_id)` — returned by [`Database::images_with_hash_and_stack`].
-type ImageHashStackRow = (i64, Vec<u8>, Option<i64>);
 /// `(path, status, content_hash, raw_path)` — returned by
 /// [`Database::all_paths`].
 pub(crate) type ImagePathStatusRow = (PathBuf, ImageStatus, Option<[u8; 32]>, Option<PathBuf>);
 
 pub struct Database {
     conn: Connection,
+    /// Shared by every scanner and restructure using this library handle.
+    /// See [`with_library_paths`] for the lock order.
+    library_paths: std::sync::Arc<Mutex<()>>,
     /// This installation's device id and hybrid logical clock, used to stamp
     /// every write that replicates to a paired device.
     identity: SyncIdentity,
@@ -291,7 +303,11 @@ impl Database {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         schema::ensure_schema(&conn)?;
         let identity = SyncIdentity::load(&conn)?;
-        Ok(Self { conn, identity })
+        let db = Self { conn, identity, library_paths: Default::default() };
+        if let Err(err) = db.recover_moves() {
+            tracing::warn!("Cannot recover interrupted moves: {err:#}");
+        }
+        Ok(db)
     }
 
     // ── Sync identity ────────────────────────────────────────────
@@ -358,6 +374,37 @@ impl Database {
             .query_row("SELECT randomblob(?1)", [n as i64], |r| r.get(0))?)
     }
 
+    /// Reserve stamps before opening the transaction. The sync clock caches
+    /// its reservation in memory, so a rollback must not undo the reservation.
+    fn delete_synced(&self, table: &str, ids: &[i64]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let stamp = self.stamp()?;
+        let tx = self.conn.unchecked_transaction()?;
+        Self::tombstone(&tx, table, ids, stamp)?;
+        {
+            let mut delete = tx.prepare(&format!("DELETE FROM {table} WHERE id = ?1"))?;
+            for id in ids {
+                delete.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn clear_synced_table(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        stamp: (i64, String),
+    ) -> anyhow::Result<usize> {
+        let ids = tx.prepare(&format!("SELECT id FROM {table}"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Self::tombstone(tx, table, &ids, stamp)?;
+        Ok(tx.execute(&format!("DELETE FROM {table}"), [])?)
+    }
+
     /// Record that the rows with `ids` in `table` were deleted locally,
     /// along with everything `ON DELETE CASCADE` will take with them.
     ///
@@ -379,17 +426,20 @@ impl Database {
     /// both sides end up with the same (empty) set either way.
     ///
     /// Call this *before* the `DELETE`, while the guids are still readable.
-    pub fn tombstone(&self, table: &str, ids: &[i64]) -> anyhow::Result<()> {
+    fn tombstone(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        ids: &[i64],
+        (rev, rev_dev): (i64, String),
+    ) -> anyhow::Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
-        debug_assert!(
+        anyhow::ensure!(
             schema::SYNCED_TABLES.contains(&table),
             "{table} is not replicated, so its deletes need no tombstone"
         );
 
-        let (rev, rev_dev) = self.stamp()?;
-        let tx = self.conn.unchecked_transaction()?;
         {
             let mut write = tx.prepare(
                 "INSERT INTO sync_tombstones (guid, entity, rev, rev_dev)
@@ -418,15 +468,13 @@ impl Database {
                     ))?;
                     let guids: Vec<String> = kids
                         .query_map(params![id], |r| r.get(0))?
-                        .filter_map(|r| r.ok())
-                        .collect();
+                        .collect::<rusqlite::Result<_>>()?;
                     for guid in guids {
                         mark(child, Some(guid))?;
                     }
                 }
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -523,232 +571,53 @@ impl Database {
         Ok(())
     }
 
-    // ── Image hash operations ─────────────────────────────────────
-
-    /// Store a perceptual hash or embedding for `image_id` under `algorithm`.
-    /// Overwrites any existing row for the same `(image_id, algorithm)` pair.
-    pub fn insert_image_hash(
+    /// Register a display file, including the case where a prior attempt
+    /// (or a scan) inserted it before its RAW companion arrived.
+    pub fn register_import(
         &self,
-        image_id: i64,
-        algorithm: &str,
-        hash_blob: &[u8],
-    ) -> anyhow::Result<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO image_hashes (image_id, algorithm, hash_blob, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![image_id, algorithm, hash_blob, now],
-        )?;
-        Ok(())
-    }
-
-    /// Count images that have no hash for `algorithm`.
-    ///
-    /// Restricted to `locality = 'local'`: a relayed row's `path` names a file
-    /// on the device that holds it, and this work opens the file.
-    pub fn count_images_without_hash(&self, algorithm: &str) -> anyhow::Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM images
-             WHERE status = 'present' AND locality = 'local'
-               AND id NOT IN (
-                   SELECT image_id FROM image_hashes WHERE algorithm = ?1
-               )",
-            params![algorithm],
+        path: &Path,
+        hash: &[u8; 32],
+        file_size: u64,
+        raw: Option<&Path>,
+    ) -> anyhow::Result<i64> {
+        anyhow::ensure!(raw != Some(path), "display and RAW must be different files");
+        // A receipt verifies bytes, not ownership. A previous attempt may
+        // have left a standalone image, a different pair or a pending move.
+        let claimed: bool = self.conn.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM images WHERE locality = 'local' AND
+                 (raw_path = ?1 OR path = ?2 OR (raw_path = ?2 AND path <> ?1))
+               UNION ALL
+               SELECT 1 FROM pending_moves WHERE
+                 old_path IN (?1, ?2) OR old_raw IN (?1, ?2) OR
+                 new_path IN (?1, ?2) OR new_raw IN (?1, ?2)
+             )",
+            params![path_to_db(path), raw.map(path_to_db)],
             |r| r.get(0),
         )?;
-        Ok(n as usize)
-    }
-
-    /// Return up to `limit` images that have no hash for `algorithm`.
-    /// Used by the background hasher to find pending work.
-    ///
-    /// Restricted to `locality = 'local'`: a relayed row's `path` names a file
-    /// on the device that holds it, and this work opens the file.
-    pub fn images_without_hash(
-        &self,
-        algorithm: &str,
-        limit: usize,
-    ) -> anyhow::Result<Vec<ImageHashCandidate>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, path, hash FROM images
-             WHERE status = 'present' AND locality = 'local'
-               AND id NOT IN (
-                   SELECT image_id FROM image_hashes WHERE algorithm = ?1
-               )
-             LIMIT ?2",
+        anyhow::ensure!(!claimed, "import path already claimed by another image or move");
+        self.insert_image_with_raw(path, hash, file_size, raw)?;
+        let (id, current): (i64, Option<String>) = self.conn.query_row(
+            "SELECT id, raw_path FROM images WHERE path = ?1 AND hash = ?2 AND locality = 'local'",
+            params![path_to_db(path), hash.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let rows = stmt
-            .query_map(params![algorithm, limit as i64], |r| {
-                let id: i64 = r.get(0)?;
-                let path: String = r.get(1)?;
-                let hash_bytes: Option<Vec<u8>> = r.get(2)?;
-                Ok((id, path, hash_bytes))
-            })?
-            .filter_map(|r| {
-                r.ok().map(|(id, path, hash_bytes)| {
-                    let hash: Option<[u8; 32]> = hash_bytes.and_then(|b| {
-                        b.try_into().ok()
-                    });
-                    (id, path_from_db(path), hash)
-                })
-            })
-            .collect();
-        Ok(rows)
-    }
-
-    /// Return all `(image_id, hash_blob)` rows for `algorithm`.
-    /// Used by the stacker to compare all hashed images.
-    pub fn images_with_hash(
-        &self,
-        algorithm: &str,
-    ) -> anyhow::Result<Vec<(i64, Vec<u8>)>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT image_id, hash_blob FROM image_hashes WHERE algorithm = ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![algorithm], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    /// Return all `(image_id, hash_blob, stack_id)` rows for `algorithm`.
-    /// Used by the stacker to seed existing cluster state.
-    pub fn images_with_hash_and_stack(
-        &self,
-        algorithm: &str,
-    ) -> anyhow::Result<Vec<ImageHashStackRow>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT ih.image_id, ih.hash_blob, i.stack_id
-             FROM image_hashes ih
-             JOIN images i ON i.id = ih.image_id
-             WHERE ih.algorithm = ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![algorithm], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    // ── Stack operations ─────────────────────────────────────────
-
-    /// Create a new stack and return its id.
-    pub fn create_stack(&self) -> anyhow::Result<i64> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let (rev, rev_dev) = self.stamp()?;
-        let guid = self.new_guid()?;
-        self.conn.execute(
-            "INSERT INTO stacks (created_at, guid, rev, rev_dev) VALUES (?1, ?2, ?3, ?4)",
-            params![now, guid, rev, rev_dev],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Assign `image_id` to `stack_id`.  Pass `None` to remove from any stack.
-    pub fn set_image_stack(&self, image_id: i64, stack_id: Option<i64>) -> anyhow::Result<()> {
-        let (rev, rev_dev) = self.stamp()?;
-        self.conn.execute(
-            "UPDATE images SET stack_id = ?1, rev = ?2, rev_dev = ?3 WHERE id = ?4",
-            params![stack_id, rev, rev_dev, image_id],
-        )?;
-        Ok(())
-    }
-
-    /// Return all images belonging to `stack_id`, ordered by id (oldest first).
-    pub fn images_in_stack(&self, stack_id: i64) -> anyhow::Result<Vec<LibraryImage>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT i.id, i.path, i.added_at, i.status,
-                    i.filename, i.taken_at, i.make, i.model, i.lens,
-                    i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, i.orientation, i.raw_path, i.hash,
-                    i.stack_id,
-                    (SELECT COUNT(*) FROM images sc
-                     WHERE sc.stack_id = i.stack_id AND sc.status = 'present') AS stack_size
-             FROM images i
-             WHERE i.stack_id = ?1 AND i.status = 'present'
-             ORDER BY i.id ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![stack_id], row_to_library_image)?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    /// Set the cover (favourite) image for a stack.
-    /// The cover is used as the grid thumbnail for the stack.
-    pub fn set_stack_cover(&self, stack_id: i64, image_id: i64) -> anyhow::Result<()> {
-        let (rev, rev_dev) = self.stamp()?;
-        self.conn.execute(
-            "UPDATE stacks SET cover_image_id = ?1, rev = ?2, rev_dev = ?3 WHERE id = ?4",
-            params![image_id, rev, rev_dev, stack_id],
-        )?;
-        Ok(())
-    }
-
-    /// Remove `image_id` from its stack.
-    ///
-    /// If after removal the stack has fewer than 2 images, the remaining
-    /// images are also unstacked and the stack row is deleted.
-    pub fn remove_from_stack(&self, image_id: i64) -> anyhow::Result<()> {
-        // Find the stack this image belongs to.
-        let stack_id: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT stack_id FROM images WHERE id = ?1",
-                params![image_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-
-        let Some(stack_id) = stack_id else {
-            return Ok(()); // not stacked
-        };
-
-        // Remove this image from the stack.
-        let (rev, rev_dev) = self.stamp()?;
-        self.conn.execute(
-            "UPDATE images SET stack_id = NULL, rev = ?1, rev_dev = ?2 WHERE id = ?3",
-            params![rev, rev_dev, image_id],
-        )?;
-
-        // If fewer than 2 images remain, disband the whole stack.
-        let remaining: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM images WHERE stack_id = ?1 AND status = 'present'",
-            params![stack_id],
-            |r| r.get(0),
-        )?;
-
-        if remaining < 2 {
-            let (rev, rev_dev) = self.stamp()?;
-            self.conn.execute(
-                "UPDATE images SET stack_id = NULL, rev = ?1, rev_dev = ?2 WHERE stack_id = ?3",
-                params![rev, rev_dev, stack_id],
-            )?;
-            self.tombstone("stacks", &[stack_id])?;
-            self.conn.execute(
-                "DELETE FROM stacks WHERE id = ?1",
-                params![stack_id],
-            )?;
+        if let Some(raw) = raw {
+            if let Some(existing) = current {
+                anyhow::ensure!(existing == path_to_db(raw), "display file already has a different RAW companion");
+            } else {
+                // A peer may already have the display from a partial copy.
+                // Publish its newly available companion in the next batch.
+                let (rev, device) = self.stamp()?;
+                let changed = self.conn.execute(
+                    "UPDATE images SET raw_path = ?1, rev = ?2, rev_dev = ?3
+                     WHERE id = ?4 AND raw_path IS NULL",
+                    params![path_to_db(raw), rev, device, id],
+                )?;
+                anyhow::ensure!(changed == 1, "display changed during import");
+            }
         }
-
-        Ok(())
+        Ok(id)
     }
 
     /// Return the DB row id for an image by file path, or `None` if not found.
@@ -867,8 +736,7 @@ impl Database {
             .query_map(params![image_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -912,319 +780,6 @@ impl Database {
             params![path_to_db(path)],
         )?;
         Ok(())
-    }
-
-    // ── Read operations ──────────────────────────────────────────
-
-    /// Search the library and return matching images with their metadata.
-    ///
-    /// With no text filter: returns all present images, ordered by
-    /// `query.order`.
-    /// With a text filter: each whitespace-delimited token must match at
-    ///   least one of: filename, make, model, lens, any AI description, or
-    ///   any assigned person name.
-    pub fn search_images(&self, query: &SearchQuery) -> anyhow::Result<Vec<LibraryImage>> {
-        match (&query.text, &query.semantic_embedding) {
-            // Hybrid: keyword + semantic vector results, merged.
-            (Some(text), Some(embedding)) => {
-                let k = if query.semantic_k == 0 { 200 } else { query.semantic_k };
-                self.search_images_hybrid(
-                    text,
-                    embedding,
-                    k,
-                    query.limit,
-                    query.offset,
-                    &query.filters(),
-                )
-            }
-            (Some(text), None) => {
-                self.search_images_text(text, query.limit, query.offset, &query.filters(), query.order)
-            }
-            (None, _) => {
-                self.search_images_all(query.limit, query.offset, &query.filters(), query.order)
-            }
-        }
-    }
-
-    /// Total number of rows `query`'s filters match, ignoring its
-    /// `limit`/`offset` — the "N photos" figure for a paged listing.
-    ///
-    /// `None` for hybrid (semantic) queries: their result set is a merge of
-    /// a keyword page and a KNN result list, so there is no row count to be
-    /// had without running the merge itself.
-    pub fn count_images(&self, query: &SearchQuery) -> anyhow::Result<Option<usize>> {
-        if query.semantic_embedding.is_some() && query.text.is_some() {
-            return Ok(None);
-        }
-
-        let (from_where, params) = match &query.text {
-            Some(text) => match text_from_where(text, Entry::Table, &query.filters()) {
-                Some(parts) => parts,
-                // No usable tokens — the row query returns nothing, so does this.
-                None => return Ok(Some(0)),
-            },
-            None => all_from_where(Entry::Table, &query.filters()),
-        };
-        // The text query joins descriptions/faces and so can repeat a row per
-        // match; `DISTINCT` mirrors its `SELECT DISTINCT`.
-        let selector = if query.text.is_some() { "COUNT(DISTINCT i.id)" } else { "COUNT(*)" };
-        let sql = format!("SELECT {selector} {from_where}");
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let n: i64 = stmt.query_row(rusqlite::params_from_iter(params), |r| r.get(0))?;
-        Ok(Some(n.max(0) as usize))
-    }
-
-    /// Every present member of collection `collection_id`, in the order the
-    /// Library grid shows the collection, with collapsed stacks **expanded**.
-    ///
-    /// This is what a collection export snapshots, and it differs from
-    /// [`Database::search_images`] in the two ways that matter for one:
-    /// there is no page limit (the gallery preview stops at 12, the grid
-    /// at 500), and a stack is not collapsed to its cover — a photo the user
-    /// put in a collection is exported even when a burst hides it behind
-    /// another frame. The grid also hides a member whose stack's cover is
-    /// *not* in the collection; that member is listed here too.
-    ///
-    /// Order: rows sort by `order`, exactly as the grid does, and then every
-    /// stack is pulled together at the position the grid draws it — its
-    /// cover's, when the cover is a member, otherwise its first member's —
-    /// cover first and the rest by that same order. So an export walks the
-    /// collection the way the user sees it, and a burst stays contiguous.
-    ///
-    /// `local_only` mirrors "Hide Remote" (rows whose bytes are on another
-    /// device are left out); `status = 'missing'` rows are never listed.
-    pub fn collection_export_members(
-        &self,
-        collection_id: i64,
-        order: SearchOrder,
-        local_only: bool,
-    ) -> anyhow::Result<Vec<LibraryImage>> {
-        let filters = Filters {
-            collection_id: Some(collection_id),
-            person_id: None,
-            local_only,
-        };
-        let (extra, params) = filter_clauses(&filters);
-        let order_by = crate::query::order_by_sql(order);
-        let sql = format!(
-            "SELECT {IMAGE_COLUMNS} FROM images i
-             WHERE i.status = 'present'{extra} {order_by}"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<LibraryImage> = stmt
-            .query_map(rusqlite::params_from_iter(params), row_to_library_image)?
-            .collect::<Result<_, _>>()?;
-
-        // Stack covers — explicit, or the lowest present id as the grid's
-        // predicate falls back to.
-        let mut covers: HashMap<i64, i64> = HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT s.id, COALESCE(s.cover_image_id,
-                          (SELECT MIN(m.id) FROM images m
-                           WHERE m.stack_id = s.id AND m.status = 'present'))
-                 FROM stacks s",
-            )?;
-            let it = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
-            for row in it {
-                let (sid, cover) = row?;
-                if let Some(cover) = cover {
-                    covers.insert(sid, cover);
-                }
-            }
-        }
-        Ok(group_stacks(rows, &covers))
-    }
-
-    /// Return all present images in `order`.
-    fn search_images_all(
-        &self,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        filters: &Filters,
-        order: SearchOrder,
-    ) -> anyhow::Result<Vec<LibraryImage>> {
-        use rusqlite::types::Value;
-
-        let limit = limit.unwrap_or(500) as i64;
-        let offset = offset.unwrap_or(0) as i64;
-
-        let (from_where, mut params) = all_from_where(Entry::Index, filters);
-        let order_by = crate::query::order_by_sql(order);
-        let sql = format!(
-            "SELECT {IMAGE_COLUMNS} {from_where} {order_by} LIMIT ? OFFSET ?"
-        );
-
-        params.push(Value::Integer(limit));
-        params.push(Value::Integer(offset));
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params), row_to_library_image)?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    /// Search present images by text tokens (AND logic).
-    ///
-    /// Each whitespace-delimited token must appear in at least one of:
-    /// EXIF fields, AI descriptions, or assigned person names.
-    fn search_images_text(
-        &self,
-        text: &str,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        filters: &Filters,
-        order: SearchOrder,
-    ) -> anyhow::Result<Vec<LibraryImage>> {
-        use rusqlite::types::Value;
-
-        let limit = limit.unwrap_or(500) as i64;
-        let offset = offset.unwrap_or(0) as i64;
-
-        let Some((from_where, mut params)) = text_from_where(text, Entry::Index, filters) else {
-            return Ok(vec![]);
-        };
-
-        let order_by = crate::query::order_by_sql(order);
-        let sql = format!(
-            "SELECT DISTINCT {IMAGE_COLUMNS} {from_where} {order_by} LIMIT ? OFFSET ?"
-        );
-
-        params.push(Value::Integer(limit));
-        params.push(Value::Integer(offset));
-
-        let tokens: Vec<String> = text
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows: Vec<LibraryImage> = stmt
-            .query_map(rusqlite::params_from_iter(params), row_to_library_image)?
-            .filter_map(|r| r.ok())
-            .collect();
-        for img in &mut rows {
-            let (field, snippet) = if let Some(f) = detect_exif_field(&self.conn, img, &tokens) {
-                (f, None)
-            } else {
-                find_description_match(&self.conn, img.id, &tokens)
-            };
-            img.search_hit = Some(SearchHit::Direct { field, snippet });
-        }
-        Ok(rows)
-    }
-
-    // ── AI description operations ─────────────────────────────────
-
-    /// Return `(id, path)` for all present images that have no description
-    /// from `model_id` yet.  Used by `spawn_ai_tagger`.
-    ///
-    /// Restricted to `locality = 'local'`: a relayed row's `path` names a file
-    /// on the device that holds it, and this work opens the file.
-    pub fn images_needing_ai_description(
-        &self,
-        model_id: &str,
-    ) -> anyhow::Result<Vec<(i64, PathBuf)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.path
-             FROM images i
-             WHERE i.status = 'present' AND i.locality = 'local'
-               AND NOT EXISTS (
-                   SELECT 1 FROM ai_descriptions ad
-                   WHERE ad.image_id = i.id AND ad.model_id = ?1
-               )",
-        )?;
-        let rows = stmt
-            .query_map(params![model_id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    path_from_db(row.get::<_, String>(1)?),
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    /// Store (or replace) an AI-generated description for one image/model pair.
-    pub fn insert_ai_description(
-        &self,
-        image_id: i64,
-        model_id: &str,
-        description: &str,
-    ) -> anyhow::Result<()> {
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let (rev, rev_dev) = self.stamp()?;
-        let guid = self.new_guid()?;
-        self.conn.execute(
-            "INSERT INTO ai_descriptions
-                 (image_id, model_id, description, created_at, guid, rev, rev_dev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(image_id, model_id) DO UPDATE SET
-                 description = excluded.description,
-                 created_at  = excluded.created_at,
-                 rev         = excluded.rev,
-                 rev_dev     = excluded.rev_dev",
-            params![image_id, model_id, description, created_at, guid, rev, rev_dev],
-        )?;
-        Ok(())
-    }
-
-    /// Retrieve the AI description for a specific image/model pair, if any.
-    pub fn ai_description_for_image(
-        &self,
-        image_id: i64,
-        model_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT description FROM ai_descriptions
-             WHERE image_id = ?1 AND model_id = ?2",
-        )?;
-        let mut rows = stmt.query(params![image_id, model_id])?;
-        Ok(rows.next()?.map(|r| r.get::<_, String>(0)).transpose()?)
-    }
-
-    /// Return all `(model_id, description)` pairs for `image_id`, ordered by
-    /// `created_at` ascending.  Used by the detail window info popup.
-    pub fn ai_descriptions_for_image(
-        &self,
-        image_id: i64,
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT model_id, description FROM ai_descriptions
-             WHERE image_id = ?1
-             ORDER BY created_at ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![image_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-
-    /// Delete every row in `ai_descriptions`.  The sentence-embedding
-    /// invalidation triggers cascade automatically.  Returns the number of
-    /// rows deleted.
-    pub fn clear_all_ai_descriptions(&self) -> anyhow::Result<usize> {
-        // A deliberate user action, so it has to propagate — otherwise the
-        // next sync refills the table from a peer that still has them.
-        let ids: Vec<i64> = self
-            .conn
-            .prepare("SELECT id FROM ai_descriptions")?
-            .query_map([], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        self.tombstone("ai_descriptions", &ids)?;
-        let n = self.conn.execute("DELETE FROM ai_descriptions", [])?;
-        Ok(n)
     }
 
     /// Return `(id, path)` for all records where EXIF has not been extracted
@@ -1327,9 +882,8 @@ impl Database {
                     raw_path.map(path_from_db),
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .map(|(p, s, h, raw)| (p, s, h.try_into().ok(), raw))
-            .collect();
+            .map(|row| row.map(|(p, s, h, raw)| (p, s, h.try_into().ok(), raw)))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1355,41 +909,31 @@ impl Database {
                     r.get::<_, Option<String>>(5)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .map(|(id, path, raw_path, taken_at, make, model)| {
+            .map(|row| {
+                let (id, path, raw_path, taken_at, make, model) = row?;
                 let camera = match (make, model) {
                     (Some(make), Some(model)) => Some(format!("{make} {model}")),
                     (Some(v), None) | (None, Some(v)) => Some(v),
                     (None, None) => None,
                 };
-                maple_import::RestructureCandidate {
+                Ok(maple_import::RestructureCandidate {
                     id,
                     current_path: path_from_db(path),
                     current_raw_path: raw_path.map(path_from_db),
                     datetime: taken_at.map(maple_import::ExifDateTime::from_unix_timestamp),
                     camera,
-                }
+                })
             })
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     /// Fetch a single image record by id.
     pub fn image_by_id(&self, id: i64) -> anyhow::Result<Option<LibraryImage>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.path, i.added_at, i.status,
-                    i.filename, i.taken_at, i.make, i.model, i.lens,
-                    i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, i.orientation, i.raw_path, i.hash,
-                    i.stack_id,
-                    CASE WHEN i.stack_id IS NOT NULL THEN
-                        (SELECT COUNT(*) FROM images sc
-                         WHERE sc.stack_id = i.stack_id AND sc.status = 'present')
-                    ELSE NULL END AS stack_size,
-                    i.locality, i.origin_device
-             FROM images i
-             WHERE i.id = ?1",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM images i WHERE i.id = ?1",
+            crate::listing::IMAGE_COLUMNS
+        ))?;
         let mut rows = stmt.query_map(params![id], row_to_library_image)?;
         Ok(rows.next().transpose()?)
     }
@@ -1431,400 +975,11 @@ impl Database {
         Ok(n as u64)
     }
 
-    // ── Debug / similarity query ─────────────────────────────────
-
-    /// Return the raw hash blob stored for `image_id` under `algorithm`, if any.
-    pub fn hash_blob_for_image(
-        &self,
-        image_id: i64,
-        algorithm: &str,
-    ) -> anyhow::Result<Option<Vec<u8>>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT hash_blob FROM image_hashes WHERE image_id = ?1 AND algorithm = ?2",
-        )?;
-        let result = stmt
-            .query_row(params![image_id, algorithm], |r| r.get(0))
-            .optional()?;
-        Ok(result)
-    }
-
-    /// Compute cosine similarity between two images' stored embeddings under
-    /// `algorithm`.
-    ///
-    /// Returns `None` if either image has no stored embedding for that
-    /// algorithm.
-    pub fn similarity_for_images(
-        &self,
-        id_a: i64,
-        id_b: i64,
-        algorithm: &str,
-    ) -> anyhow::Result<Option<f32>> {
-        let blob_a = self.hash_blob_for_image(id_a, algorithm)?;
-        let blob_b = self.hash_blob_for_image(id_b, algorithm)?;
-        let (Some(a), Some(b)) = (blob_a, blob_b) else {
-            return Ok(None);
-        };
-        let ea: Vec<f32> = a
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let eb: Vec<f32> = b
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        Ok(Some(crate::models::image_cosine_similarity(&ea, &eb)))
-    }
-
-    /// Return all distinct algorithm keys currently stored in `image_hashes`.
-    pub fn stored_algorithms(&self) -> anyhow::Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT algorithm FROM image_hashes ORDER BY algorithm",
-        )?;
-        let rows = stmt
-            .query_map([], |r| r.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    }
-}
-
-// ── Helpers ──────────────────────────────────────────────────────
-
-/// Return the EXIF field name that first satisfies any of `tokens`, or `None`
-/// when the match must have come from an AI description or a person name.
-///
-/// Checks the curated fields (filename, camera, lens) plus every
-/// comprehensive EXIF tag stored for the image; for the latter, the
-/// returned "field" is the tag's own name (e.g. `"ExposureTime"`).
-pub(crate) fn detect_exif_field(
-    conn: &Connection,
-    img: &LibraryImage,
-    tokens: &[String],
-) -> Option<String> {
-    let meta = &img.meta;
-    let extra_tags: Vec<(String, String)> = conn
-        .prepare("SELECT tag, value FROM image_exif_tags WHERE image_id = ?1")
-        .and_then(|mut stmt| {
-            stmt.query_map(params![img.id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        })
-        .unwrap_or_default();
-
-    for token in tokens {
-        if meta
-            .filename
-            .as_deref()
-            .map(|s| s.to_lowercase().contains(token.as_str()))
-            .unwrap_or(false)
-        {
-            return Some("filename".to_owned());
-        }
-        let camera = format!(
-            "{} {}",
-            meta.make.as_deref().unwrap_or(""),
-            meta.model.as_deref().unwrap_or("")
-        )
-        .to_lowercase();
-        if camera.trim().contains(token.as_str()) {
-            return Some("camera".to_owned());
-        }
-        if meta
-            .lens
-            .as_deref()
-            .map(|s| s.to_lowercase().contains(token.as_str()))
-            .unwrap_or(false)
-        {
-            return Some("lens".to_owned());
-        }
-        if let Some((tag, _)) = extra_tags.iter().find(|(_, v)| v.to_lowercase().contains(token.as_str())) {
-            return Some(tag.clone());
-        }
-    }
-    None
-}
-
-/// Search AI descriptions for `image_id` to find the best matching sentence.
-///
-/// Prefers a sentence that contains ALL tokens (so "orange cat" shows a
-/// sentence with both words).  Falls back to the first sentence that contains
-/// any token when no all-match sentence exists.
-/// Returns `("description", Some(sentence))` when found or
-/// `("person name", None)` when no description text matches (meaning the
-/// keyword hit came from a joined person name instead).
-fn find_description_match(
-    conn: &Connection,
-    image_id: i64,
-    tokens: &[String],
-) -> (String, Option<String>) {
-    let descriptions: Vec<String> = conn
-        .prepare("SELECT description FROM ai_descriptions WHERE image_id = ?1")
-        .ok()
-        .and_then(|mut stmt| {
-            stmt.query_map(params![image_id], |row| row.get::<_, String>(0))
-                .ok()
-                .map(|rows| rows.filter_map(|r| r.ok()).collect())
-        })
-        .unwrap_or_default();
-
-    let mut any_match: Option<String> = None;
-
-    for desc in &descriptions {
-        for sentence in crate::semantic::split_sentences(desc) {
-            let lower = sentence.to_lowercase();
-            // Ideal: a sentence that satisfies every token.
-            if tokens.iter().all(|t| lower.contains(t.as_str())) {
-                return ("description".to_owned(), Some(sentence));
-            }
-            // Keep the first partial match as a fallback.
-            if any_match.is_none() && tokens.iter().any(|t| lower.contains(t.as_str())) {
-                any_match = Some(sentence);
-            }
-        }
-    }
-
-    if let Some(sentence) = any_match {
-        return ("description".to_owned(), Some(sentence));
-    }
-    ("person name".to_owned(), None)
-}
-
-/// Escape SQL LIKE special characters in a search token.
-fn escape_like_token(token: &str) -> String {
-    token
-        .to_lowercase()
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
-// ── Listing SQL fragments ────────────────────────────────────────
-//
-// The row listing and its `COUNT(*)` twin must apply exactly the same
-// filters, or the "N photos" figure disagrees with what the grid can page
-// through.  Both are assembled from the fragments below rather than being
-// written out twice.
-
-/// How a listing enters `images` — the one place the row query and its
-/// `COUNT(*)` twin are allowed to differ.
-///
-/// The paged listing wants the V17 ordering index: `LIMIT` means it only
-/// touches `limit + offset` rows, and the index hands them over already
-/// sorted.  The count has no `LIMIT` and needs `stack_id` for every present
-/// row, which those indexes do not carry — the planner walks one anyway and
-/// then fetches each row from the table in index order, one random read per
-/// row across the whole file.  Reading the table instead is ~7× faster, and
-/// still leaves the collection/person filters free to drive the query
-/// through `images`' INTEGER PRIMARY KEY, which `NOT INDEXED` does not
-/// forbid.
-#[derive(Clone, Copy)]
-enum Entry {
-    /// Through whichever ordering index matches the `ORDER BY`.
-    Index,
-    /// Straight down the table (unlimited aggregate — no ordering to serve).
-    Table,
-}
-
-impl Entry {
-    fn images(self) -> &'static str {
-        match self {
-            Entry::Index => "FROM images i",
-            Entry::Table => "FROM images i NOT INDEXED",
-        }
-    }
-}
-
-/// A stack contributes exactly one row to the listing: the image the stack
-/// names as its cover, or its lowest-id present member when it names none.
-///
-/// Correlated subqueries over `i` alone, rather than a join against a
-/// materialised `stack_covers` CTE.  A cover test that reaches across a join
-/// (`i.stack_id IS NULL OR i.id = sc.cover_id`) leaves SQLite unable to use
-/// any index to satisfy the listing's `ORDER BY`, so it sorted the entire
-/// table into a temp b-tree for every page the grid asked for — and adding
-/// the V17 ordering indexes made that *worse*, because the CTE's own scan
-/// then went through them too.  Written this way the ordering index drives
-/// the scan and the cover test is a per-row filter.
-///
-/// A `stack_id` pointing at a row `stacks` no longer has yields NULL here,
-/// which excludes the image — the same thing the outer join did.
-const STACK_COVER_PREDICATE: &str = "(
-             i.stack_id IS NULL
-             OR i.id = (
-                 SELECT COALESCE(
-                            s.cover_image_id,
-                            (SELECT MIN(m.id) FROM images m
-                             WHERE m.stack_id = i.stack_id AND m.status = 'present'))
-                 FROM stacks s WHERE s.id = i.stack_id
-             )
-           )";
-
-/// Column list consumed by [`row_to_library_image`], in its expected order.
-///
-/// `stack_size` stays NULL for an unstacked image (`row_to_library_image`
-/// hands it on as `Option`), which is what the outer join used to produce.
-const IMAGE_COLUMNS: &str = "i.id, i.path, i.added_at, i.status,
-            i.filename, i.taken_at, i.make, i.model, i.lens,
-            i.focal_length, i.aperture, i.iso,
-            i.width, i.height, i.orientation, i.raw_path, i.hash,
-            i.stack_id,
-            CASE WHEN i.stack_id IS NOT NULL THEN
-                (SELECT COUNT(*) FROM images m
-                 WHERE m.stack_id = i.stack_id AND m.status = 'present')
-            ELSE NULL END,
-            i.locality, i.origin_device";
-
-/// `AND` clauses (and their bound ids) for the optional collection/person
-/// filters, shared by the plain and text listings.
-fn filter_clauses(f: &Filters) -> (String, Vec<rusqlite::types::Value>) {
-    use rusqlite::types::Value;
-
-    let mut sql = String::new();
-    let mut params = Vec::new();
-    if f.local_only {
-        // Unparameterised because it is not user input: `locality` has two
-        // values and this is one of them.
-        sql.push_str(" AND i.locality = 'local'");
-    }
-    if let Some(cid) = f.collection_id {
-        sql.push_str(" AND i.id IN (SELECT image_id FROM collection_images WHERE collection_id = ?)");
-        params.push(Value::Integer(cid));
-    }
-    if let Some(pid) = f.person_id {
-        sql.push_str(" AND i.id IN (SELECT image_id FROM face_detections WHERE person_id = ?)");
-        params.push(Value::Integer(pid));
-    }
-    (sql, params)
-}
-
-/// `FROM … WHERE …` for an unfiltered (no text) listing, plus its params.
-fn all_from_where(entry: Entry, f: &Filters) -> (String, Vec<rusqlite::types::Value>) {
-    let (extra, params) = filter_clauses(f);
-    let sql = format!(
-        "{}
-         WHERE i.status = 'present'
-           AND {STACK_COVER_PREDICATE}{extra}",
-        entry.images()
-    );
-    (sql, params)
-}
-
-/// `FROM … WHERE …` for a text listing, plus its params. `None` when `text`
-/// holds no usable tokens (the caller returns an empty result).
-fn text_from_where(
-    text: &str,
-    entry: Entry,
-    f: &Filters,
-) -> Option<(String, Vec<rusqlite::types::Value>)> {
-    use rusqlite::types::Value;
-
-    let like_patterns: Vec<String> = text
-        .split_whitespace()
-        .map(|t| format!("%{}%", escape_like_token(t)))
-        .collect();
-    if like_patterns.is_empty() {
-        return None;
-    }
-
-    // Each token must match somewhere in the combined EXIF fields OR
-    // in any AI description OR in any assigned person name OR in any
-    // comprehensive EXIF tag value (shutter speed, GPS, flash, …).
-    let exif_expr = "LOWER(COALESCE(i.filename,'') || ' ' || \
-               COALESCE(i.make,'')     || ' ' || \
-               COALESCE(i.model,'')    || ' ' || \
-               COALESCE(i.lens,''))";
-    let ai_expr = "LOWER(COALESCE(ad.description,''))";
-    let person_expr = "LOWER(COALESCE(p.name,''))";
-    let exif_tags_expr = "EXISTS (SELECT 1 FROM image_exif_tags t \
-                           WHERE t.image_id = i.id AND LOWER(t.value) LIKE ? ESCAPE '\\')";
-
-    let token_conditions: String = like_patterns
-        .iter()
-        .map(|_| {
-            format!(
-                "({exif_expr} LIKE ? ESCAPE '\\' \
-                  OR {ai_expr} LIKE ? ESCAPE '\\' \
-                  OR {person_expr} LIKE ? ESCAPE '\\' \
-                  OR {exif_tags_expr})"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ");
-
-    let (extra, extra_params) = filter_clauses(f);
-    let sql = format!(
-        "{}
-         LEFT JOIN ai_descriptions ad ON ad.image_id = i.id
-         LEFT JOIN face_detections fd ON fd.image_id = i.id
-         LEFT JOIN persons p ON p.id = fd.person_id
-         WHERE i.status = 'present'
-           AND {token_conditions}
-           AND {STACK_COVER_PREDICATE}{extra}",
-        entry.images()
-    );
-
-    // Each token pattern appears four times: EXIF, AI desc, person name, EXIF tags.
-    let params: Vec<Value> = like_patterns
-        .into_iter()
-        .flat_map(|p| {
-            [
-                Value::Text(p.clone()),
-                Value::Text(p.clone()),
-                Value::Text(p.clone()),
-                Value::Text(p),
-            ]
-        })
-        .chain(extra_params)
-        .collect();
-
-    Some((sql, params))
 }
 
 // ── Row-mapping helper ───────────────────────────────────────────
 
-/// Pull every stack in `rows` together at the position the grid draws it.
-///
-/// `rows` arrive in display order with stacks scattered by their own sort
-/// keys. A stack is placed where its cover sits when the cover is among
-/// `rows`, otherwise where its first member sits; inside the group the cover
-/// leads and the rest keep their relative order. Unstacked rows do not move.
-fn group_stacks(rows: Vec<LibraryImage>, covers: &HashMap<i64, i64>) -> Vec<LibraryImage> {
-    let present: std::collections::HashSet<i64> = rows.iter().map(|r| r.id).collect();
-    // Anchor id per stack: the row whose position the whole stack takes.
-    let mut anchor: HashMap<i64, i64> = HashMap::new();
-    for r in &rows {
-        if let Some(sid) = r.stack_id {
-            let cover = covers.get(&sid).copied().filter(|c| present.contains(c));
-            anchor.entry(sid).or_insert_with(|| cover.unwrap_or(r.id));
-        }
-    }
-    let mut groups: HashMap<i64, Vec<LibraryImage>> = HashMap::new();
-    let mut order: Vec<Result<LibraryImage, i64>> = Vec::with_capacity(rows.len());
-    for r in rows {
-        match r.stack_id {
-            None => order.push(Ok(r)),
-            Some(sid) => {
-                if anchor.get(&sid) == Some(&r.id) {
-                    order.push(Err(sid));
-                    groups.entry(sid).or_default().insert(0, r);
-                } else {
-                    groups.entry(sid).or_default().push(r);
-                }
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(order.len());
-    for slot in order {
-        match slot {
-            Ok(r) => out.push(r),
-            Err(sid) => out.extend(groups.remove(&sid).unwrap_or_default()),
-        }
-    }
-    out
-}
-
-fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryImage> {
+pub(crate) fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryImage> {
     let status_str: String = row.get(3)?;
     let meta = ImageMetadata {
         filename: row.get(4)?,
@@ -1846,6 +1001,7 @@ fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryImag
     let stack_size: Option<i64> = row.get(18)?;
     let locality: String = row.get(19)?;
     let origin_device: Option<String> = row.get(20)?;
+    let lost: bool = row.get(21)?;
     Ok(LibraryImage {
         id: row.get(0)?,
         path: path_from_db(row.get::<_, String>(1)?),
@@ -1859,6 +1015,7 @@ fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryImag
         search_hit: None,
         locality: Locality::from_str(&locality),
         origin_device,
+        lost,
     })
 }
 
@@ -1867,6 +1024,8 @@ fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryImag
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listing::{all_from_where, Entry, IMAGE_COLUMNS};
+    use crate::query::Filters;
 
     fn tmp_db() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
@@ -1876,6 +1035,38 @@ mod tests {
 
     fn fake_hash(seed: u8) -> [u8; 32] {
         [seed; 32]
+    }
+
+    #[test]
+    fn unreadable_details_are_errors_not_empty_sections() {
+        let (_dir, db) = tmp_db();
+        let path = Path::new("photo.jpg");
+        db.insert_image(path, &fake_hash(1), 1024).unwrap();
+        let id = db.image_id_for_path(path).unwrap().unwrap();
+        assert!(db.exif_tags_for_image(id).unwrap().is_empty());
+        assert!(db.ai_descriptions_for_image(id).unwrap().is_empty());
+        db.insert_ai_description(id, "test-model", "portrait").unwrap();
+        db.conn.execute(
+            "INSERT INTO image_exif_tags(image_id, tag, value) VALUES (?1, 'Make', x'ff')",
+            [id],
+        ).unwrap();
+        db.conn.execute("UPDATE ai_descriptions SET model_id = x'ff'", []).unwrap();
+        assert!(db.exif_tags_for_image(id).is_err());
+        assert!(db.ai_descriptions_for_image(id).is_err());
+    }
+
+    #[test]
+    fn unreadable_listing_row_does_not_truncate_a_page() {
+        let (_dir, db) = tmp_db();
+        for name in ["good.jpg", "bad.jpg"] {
+            db.insert_image(Path::new(name), &fake_hash(1), 1024).unwrap();
+        }
+        let all = SearchQuery::default();
+        let text = SearchQuery::default().with_text("jpg");
+        assert_eq!(db.search_images(&text).unwrap().len(), 2);
+        db.conn.execute("UPDATE images SET raw_path = x'ff' WHERE path = 'bad.jpg'", []).unwrap();
+        assert!(db.search_images(&all).is_err());
+        assert!(db.search_images(&text).is_err());
     }
 
     /// A library holding one photo of its own and one relayed from a peer.
@@ -2606,7 +1797,7 @@ mod tests {
 
         let (from_where, mut params) = all_from_where(
             Entry::Index,
-            &Filters { collection_id, person_id, local_only: false },
+            &Filters { collection_id, person_id, local_only: false, lost_only: false },
         );
         let order_by = crate::query::order_by_sql(order);
         let sql = format!(

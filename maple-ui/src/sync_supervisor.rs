@@ -118,6 +118,11 @@ impl SyncSupervisor {
         &self.trust
     }
 
+    pub fn unavailable_reason(&self) -> Option<String> {
+        self.trust.lock().unwrap_or_else(|e| e.into_inner())
+            .unavailable_reason().map(str::to_owned)
+    }
+
     pub fn pairing_slot(&self) -> PairingSlot {
         self.pairing.clone()
     }
@@ -147,7 +152,24 @@ impl SyncSupervisor {
         // may no longer hold a key for, failing slowly instead of at once.
         self.blobs.clear();
 
-        let settings = maple_state::Settings::load();
+        if let Some(reason) = self.unavailable_reason() {
+            *self.browser.borrow_mut() = None;
+            let mut status = SyncStatus::for_role(SyncRole::Off);
+            status.last_error = Some(reason);
+            set_status(&self.status, status);
+            return;
+        }
+
+        let settings = match maple_state::Settings::try_load() {
+            Ok(settings) => settings,
+            Err(err) => {
+                *self.browser.borrow_mut() = None;
+                let mut status = SyncStatus::for_role(SyncRole::Off);
+                status.last_error = Some(err.to_string());
+                set_status(&self.status, status);
+                return;
+            }
+        };
         let role = {
             let db = maple_db::lock_db(&self.db);
             // Published for *every* role, unlike the master handle above. A
@@ -523,5 +545,41 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_trust_blocks_both_roles_across_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = maple_db::Database::open(&temp.path().join("library.db")).unwrap();
+        let trust = TrustStore::unavailable(db.device_id(), "local", "Unreadable pairing file".into());
+        let db = Arc::new(Mutex::new(db));
+        let status = SyncStatus::cell(SyncRole::Master);
+        let supervisor = SyncSupervisor::new(
+            db.clone(),
+            Arc::new(Mutex::new(trust)),
+            PairingSlot::new(),
+            status.clone(),
+            crate::sync_pairing::db_random(db.clone()),
+            Arc::new(maple_db::ThumbnailCache::open(temp.path()).unwrap()),
+            128,
+            80,
+        );
+        for role in [SyncRole::Master, SyncRole::Servant] {
+            maple_db::lock_db(&db).set_sync_role(role).unwrap();
+            supervisor.restart();
+            assert!(supervisor.worker.borrow().is_none());
+            assert!(supervisor.server.borrow().is_none());
+            assert!(supervisor.advertiser.borrow().is_none());
+            assert!(supervisor.browser.borrow().is_none());
+            let status = status.lock().unwrap();
+            assert_eq!(status.role, SyncRole::Off);
+            assert_eq!(status.last_error.as_deref(), Some("Unreadable pairing file"));
+            assert_eq!(maple_db::lock_db(&db).sync_role().unwrap(), role);
+        }
     }
 }

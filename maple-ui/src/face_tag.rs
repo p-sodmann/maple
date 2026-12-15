@@ -125,26 +125,43 @@ pub fn open(db: Db) {
     FACE_TAG.with(|cell| {
         let guard = cell.borrow();
         let Some(ctx) = guard.as_ref() else { return };
-        // A session left open (window still showing) ends here, before its
-        // deletes could be lost under the new queue.
+        // A failed refresh must not finalize deferred deletions or discard
+        // the current position. Only replace the session after all reads succeed.
+        let next = match read_session(&db) {
+            Ok(session) => session,
+            Err(err) => {
+                tracing::warn!("Failed to load face queue: {err:#}");
+                ctx.window.set_read_failed(true);
+                ctx.window.invoke_focus_keys();
+                ctx.window.show().unwrap_or_else(|e| tracing::error!("face_tag: show: {e}"));
+                return;
+            }
+        };
+        ctx.window.set_read_failed(false);
         end_session(&ctx.session, &ctx.db);
-
-        let entries = collect_untagged_faces(&db);
-        if entries.is_empty() {
+        if next.entries.is_empty() {
             tracing::info!("face_tag: no untagged faces");
             let _ = ctx.window.hide();
             return;
         }
-        *ctx.session.borrow_mut() = Session {
-            status: vec![Status::Pending; entries.len()],
-            entries,
-            index: 0,
-            known: face_service::load_embedding_matrix(&db),
-            threshold: maple_state::Settings::load().face.similarity_threshold,
-        };
+        *ctx.session.borrow_mut() = next;
         load_face(&ctx.window.as_weak(), &ctx.session);
         ctx.window.show().unwrap_or_else(|e| tracing::error!("face_tag: show: {e}"));
     });
+}
+
+fn read_session(db: &Db) -> anyhow::Result<Session> {
+    let entries = collect_untagged_faces(db)?;
+    if entries.is_empty() {
+        return Ok(Session::empty());
+    }
+    Ok(Session {
+        status: vec![Status::Pending; entries.len()],
+        entries,
+        index: 0,
+        known: face_service::load_embedding_matrix(db)?,
+        threshold: maple_state::Settings::load().face.similarity_threshold,
+    })
 }
 
 // ── Window construction ────────────────────────────────────────────
@@ -152,6 +169,11 @@ pub fn open(db: Db) {
 fn build(db: Db) -> Result<FaceTagCtx, slint::PlatformError> {
     let window = FaceTagWindow::new()?;
     let session = Rc::new(RefCell::new(Session::empty()));
+
+    window.on_retry({
+        let db = db.clone();
+        move || open(db.clone())
+    });
 
     window.on_back({
         let w = window.as_weak();

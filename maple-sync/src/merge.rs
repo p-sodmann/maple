@@ -39,11 +39,7 @@ pub fn apply_and_refresh(
             tracing::warn!("sync: could not refresh person {person_id} after merge: {e}");
         }
     }
-    for collection_id in &report.touched_collections {
-        if let Err(e) = db.update_collection_representative(*collection_id) {
-            tracing::warn!("sync: could not refresh collection {collection_id} after merge: {e}");
-        }
-    }
+    db.refresh_collection_covers(report.touched_collections.iter().copied());
 
     Ok(report)
 }
@@ -62,6 +58,56 @@ pub fn may_advance(report: &ApplyReport) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascading_image_delete_invalidates_the_cover_before_links_disappear() {
+        use maple_db::sync::{Entity, Stamp, SyncRow, Tombstone};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let cid = db.create_collection("Trip", "#fff", None).unwrap();
+        let path = dir.path().join("photo.jpg");
+        db.insert_image(&path, &[1; 32], 5).unwrap();
+        db.add_image_to_collection(cid, db.image_id_for_path(&path).unwrap().unwrap()).unwrap();
+        let changes = db.collect_changes(0, 100).unwrap();
+        let guid = changes.rows.into_iter().find_map(|r| match r {
+            SyncRow::Image(image) => Some(image.guid),
+            _ => None,
+        }).unwrap();
+        let batch = SyncBatch {
+            tombstones: vec![Tombstone {
+                guid,
+                entity: Entity::Image,
+                stamp: Stamp::new(changes.next_rev + 1, "peer"),
+            }],
+            ..Default::default()
+        };
+        let report = apply_and_refresh(&db, &batch, "peer").unwrap();
+        assert_eq!(report.touched_collections, vec![cid]);
+        assert_eq!(db.all_collections_with_representatives().unwrap()[0].image_id, None);
+    }
+
+    #[test]
+    fn remote_edits_refresh_the_cover_without_stamping_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = Database::open(&dir.path().join("origin.db")).unwrap();
+        let peer = Database::open(&dir.path().join("peer.db")).unwrap();
+        let cid = origin.create_collection("Trip", "#fff", None).unwrap();
+        let path = dir.path().join("photo.jpg");
+        origin.insert_image(&path, &[1; 32], 5).unwrap();
+        let image = origin.image_id_for_path(&path).unwrap().unwrap();
+        origin.add_image_to_collection(cid, image).unwrap();
+        let batch = origin.collect_changes(0, 100).unwrap();
+        apply_and_refresh(&peer, &batch, origin.device_id()).unwrap();
+        let cover = || peer.all_collections_with_representatives().unwrap()[0].image_id;
+        assert!(cover().is_some());
+        assert!(peer.collect_changes(batch.next_rev, 100).unwrap().rows.is_empty());
+
+        origin.remove_image_from_collection(cid, image).unwrap();
+        let removal = origin.collect_changes(batch.next_rev, 100).unwrap();
+        apply_and_refresh(&peer, &removal, origin.device_id()).unwrap();
+        assert_eq!(cover(), None);
+    }
 
     #[test]
     fn a_clean_apply_advances_the_watermark() {

@@ -55,8 +55,9 @@ control on the same screen. The preview gets most of the available space.
   longest-edge cap. Offer Off, Real-ESRGAN, SeedVR2 and Kandinsky. An explicit
   Off switch avoids confusing native-scale generative enhancement with simple resizing.
 - Show relevant model settings inline. For Kandinsky start at creativity 3 and
-  guard 6 px. Keep automatic tone, JPEG repair and face restoration under
-  Advanced. Keep basic contrast separate from local contrast enhancement.
+  guard 6 px. Keep JPEG repair and face restoration under Advanced.
+  Automatic tone is an adjustment, not an enhancement: an **Auto** button in
+  Adjustments (AdaInt, run in Maple and previewed live). Keep basic contrast separate from local contrast enhancement.
 - **Export & Next** validates and freezes the current settings, adds the photo to
   the queue, then advances immediately. The last button reads **Export & Finish**.
   **Skip** submits nothing. Back and filmstrip navigation restore each draft.
@@ -79,10 +80,12 @@ control on the same screen. The preview gets most of the available space.
 2. Bake in EXIF orientation once, apply quarter turns and straightening, then
    crop in the rotated coordinate system. Store crop edges as fractions of that
    frame. Keep the crop within valid image bounds after straightening.
-3. Apply selected restoration and automatic tone, then manual temperature,
+3. Apply selected restoration, then automatic tone (the photo's AdaInt LUT,
+   predicted from the whole oriented photo), then manual temperature,
    brightness and contrast, then optional SR, guard, adaptive blend and faces.
-   Share the manual adjustment formulas between preview and export. The
-   inexpensive preview omits model inference. Write correct orientation,
+   Share the adjustment formulas, automatic tone included, between preview
+   and export. The preview omits the Python models; AdaInt is small enough to
+   run in Maple. Write correct orientation,
    dimensions and colour metadata, honoring the chosen privacy options.
 4. Save to a temporary output and publish atomically. Never modify a source
    photo or its library record during export.

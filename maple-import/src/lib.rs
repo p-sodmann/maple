@@ -2,6 +2,7 @@
 //!
 //! Scans source directories for images and handles file import.
 
+pub mod budget;
 mod copy;
 mod embed_cache;
 pub mod exif_date;
@@ -13,12 +14,14 @@ pub mod path_template;
 pub mod preview;
 mod preview_cache;
 pub mod raw;
+pub mod read_metrics;
 pub mod restructure;
 mod scan;
 pub mod session;
 pub mod sharpness;
 
-pub use copy::{copy_images, place_file, place_pair, CopyResult, CopySummary};
+pub use budget::{Budgeted, StallLimit};
+pub use copy::{copy_images, copy_images_resuming, copy_images_with_receipts, place_file, place_pair, CopyBatch, CopyResult, CopySummary};
 pub use embed_cache::EmbeddingCache;
 pub use exif_date::ExifDateTime;
 pub use exif_read::ExifContext;

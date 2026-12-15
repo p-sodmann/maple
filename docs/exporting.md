@@ -72,10 +72,29 @@ the photo.
 
 ### Adjustments
 
+**Auto** asks a small neural network (AdaInt) how this photo should look and
+applies its answer as a colour and tone correction, at once and in the
+preview. An **Auto** slider then sets how much of it to use (100% is the
+network's full suggestion); click **Auto** again, or drag the slider to 0, to
+turn it off. The network looks at the whole photo, so cropping or zooming
+never changes its suggestion, and the export uses exactly the correction you
+saw. It was trained on professional edits of camera raw photos, so on photos
+a phone has already processed it can push contrast and colour further than
+you want. That is what the slider is for. It adds a fraction of a second
+per photo and does not need the AI enhancement tools.
+
+The first click on **Auto** downloads its model (2.5 MB, once) into Maple's
+settings folder; Auto switches on when it arrives. This needs Python 3 and a
+network connection. To download it ahead of time, or on a machine where the
+automatic download fails, run `python3 scripts/adaint/fetch_model.py`. An
+export that uses Auto fails with a clear message if the model has since been
+removed, rather than exporting without the correction you approved.
+
 The sliders are **Temperature**, **Brightness**, **Contrast**, **Saturation**,
-**Shadows** and **Highlights**. Each one has a ↺ button that resets it alone,
+**Shadows** and **Highlights**. They apply on top of Auto, so you can correct
+its suggestion. Each one has a ↺ button that resets it alone,
 and double-clicking a slider also resets it. When every slider is at its
-neutral value, the colours are not changed at all.
+neutral value and Auto is off, the colours are not changed at all.
 
 ### Enhancement
 
@@ -88,14 +107,15 @@ neutral value, the colours are not changed at all.
 | **Creativity** (Kandinsky) | how much new detail the model may invent (0–8, default 3) |
 | **Guard** (Kandinsky, SeedVR2) | keeps the original's broad shapes and colours and takes only fine detail from the model, in output pixels. 0 turns the guard off |
 | **Adaptive** | varies denoising and upscaling according to how much detail each area has |
-| **Advanced** | JPEG repair (Auto repairs JPEG sources only), automatic tone, face restoration |
+| **Advanced** | JPEG repair (Auto repairs JPEG sources only), face restoration |
 
 Kandinsky and SeedVR2 are *generative*: they invent plausible detail, and they
 still run at 1×. Use them for holiday photos, not for reading a number plate.
 Each model keeps its own settings, so switching models and back loses nothing.
 
 **Apply to remaining…** copies this photo's colour, enhancement and size
-settings to every photo you have not reviewed or exported yet. It never copies
+settings to every photo you have not reviewed or exported yet. Auto is copied
+as an amount: each photo gets its own correction, not this photo's. It never copies
 framing, and it never changes exports that are already queued.
 
 ### Moving through the photos
@@ -112,6 +132,47 @@ A photo that is already queued offers **Replace queued export**, which replaces
 the queued export with your new settings. A photo that is already exporting or
 exported offers **Export new version**, which keeps the earlier file and adds
 another one.
+
+### Checking an export against the original
+
+Once a photo's export is saved, **Compare export** (or **V**) shows the
+exported file in place of the editing preview. Press **Space** to switch
+between the export and the original, and press Space again to switch back.
+
+The original is shown with the same framing as the export (rotation, flips,
+straightening and crop) and at the same pixel size, but without colour
+adjustments or enhancement. Nothing moves when you switch, so whatever changes
+on screen was done by the adjustments, restoration or upscaling.
+
+| Action | Mouse | Key |
+|---|---|---|
+| Switch between export and original | **Showing export / original** button | Space |
+| Zoom in or out at the pointer | scroll wheel | + / − |
+| Whole picture | **Fit** | 0 |
+| One export pixel per screen pixel | **100%** | 1 |
+| Move around | drag | |
+| Back to editing | **Back to editing** | Esc |
+
+Zoom and position stay the same when you switch, so you can zoom in on one
+detail and flip between the two versions. If the exported file has been moved
+or deleted, the view says so.
+
+### Edits carry over to the next export
+
+Maple remembers each photo's framing (rotation, flips, straightening, crop and
+aspect) and colour adjustments. The next time you export a collection that
+contains the same photo, it opens with those edits instead of starting from
+scratch. This works for any collection the photo is in.
+
+- **Enhancement and output size are not carried over.** They come from what
+  you choose in the setup window for this export.
+- A photo counts as edited once you have looked at it in the review window or
+  exported it. **Reset** makes Maple forget the photo's edits.
+- Edits belong to the exact file. If a photo is rotated in Maple, its file
+  changes and it starts fresh.
+- **Automatic** exports neither use nor change remembered edits.
+
+The edits are stored in `exports/looks.json` in Maple's settings folder.
 
 ## The queue
 
@@ -162,31 +223,64 @@ These photos cannot be exported:
 
 ## Installing the enhancement models
 
-Plain exports need nothing extra. Enhancement uses the Python tools in
-`scripts/enhance`, and a CUDA GPU is strongly recommended.
+Plain exports need nothing extra. Enhancement uses Maple's Python tools, and
+a CUDA GPU is strongly recommended. Installing needs
+[uv](https://docs.astral.sh/uv/) and several GB of disk for the Python
+environment.
+
+**From the macOS app.** `Maple.app` carries the tools but cannot run them from
+inside the app itself. Run its installer once in Terminal:
+
+```sh
+"/Applications/Maple.app/Contents/Resources/enhance/install.sh"
+```
+
+It copies the tools to `~/Library/Application Support/maple/enhance` and sets
+up their environment there. Maple finds them on its own, and an open export
+window notices them without a restart. Run the installer again after updating
+Maple to update the tools too; downloaded models are kept. The export window
+shows the same command when an export needs the tools and they are missing.
+
+**From a source checkout.**
 
 ```sh
 cd scripts/enhance
-uv sync --locked --extra all --extra kandinsky   # Python environment (.venv)
-./setup_seedvr2.sh                               # only if you want SeedVR2
+./install.sh             # or: uv sync --locked --extra all --extra kandinsky
+./install.sh --seedvr2   # also set up SeedVR2
 ```
 
-- **Small models** download automatically into `scripts/enhance/models` the
+In a checkout the installer leaves the tools where they are.
+
+- **Small models** download automatically into the tools' `models` folder the
   first time they are needed. This covers SCUNet, FBCNN, Real-ESRGAN, GFPGAN
   and CodeFormer.
 - **Kandinsky ImageSR 2.0** is about 8 GB. The **Checks** box says when an
-  export will download it.
-- **SeedVR2** needs its own folder, created by `setup_seedvr2.sh`. If it is
-  missing, the Checks box says so and the export cannot start.
+  export will download it. While it downloads, the review window shows
+  "Exporting (downloading …)" for that photo.
+- **SeedVR2** needs its own folder, created by `install.sh --seedvr2` (or
+  `setup_seedvr2.sh`). It needs CUDA, so the installer skips it on macOS. If
+  it is missing, the Checks box says so and the export cannot start.
 
 Maple looks for the tools in this order:
 
 1. the folder named by the environment variable `MAPLE_ENHANCE_DIR`;
 2. the `scripts/enhance` folder of the source checkout Maple was built from;
-3. an `enhance` folder next to the Maple program.
+3. an `enhance` folder next to the Maple program;
+4. `enhance` in Maple's settings folder, which is where `install.sh` puts
+   them (`~/Library/Application Support/maple/enhance` on macOS,
+   `~/.config/maple/enhance` on Linux).
 
 Maple starts one enhancement process when the first photo needs it, and keeps
 it running so that the models load only once. If the process stops, the photo
 it was working on fails, the next photo starts a fresh process, and **Retry
 failed** finishes the failed one. Its output goes to `exports/enhance-worker.log`
 in Maple's settings folder. Check that log first when an enhanced export fails.
+
+**A stuck process is stopped.** The process reports what it is doing: each
+stage, each SeedVR2 tile as it finishes, and a sign of life every few seconds
+while it downloads. If it reports nothing for 30 minutes, Maple stops it,
+along with anything it started, and the photo fails with "stopped
+responding". A process that takes longer than 5 minutes to start is given up
+on the same way. Long runs are not cut short as long as they keep reporting.
+If a slow machine needs longer than 30 minutes for one step, start Maple with
+`MAPLE_ENHANCE_TIMEOUT_SECS` set to a larger number of seconds.

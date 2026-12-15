@@ -27,7 +27,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped on any incompatible change to the envelopes below.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: batches carry `image_holdings` rows (which devices hold each photo's
+/// file), an entity a version-1 peer cannot parse.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest request body the server will read, in bytes.
 ///

@@ -51,9 +51,14 @@ thread_local! {
 /// Takes the sync supervisor alongside `db`: the card does not merely display
 /// the role, it changes it, and a role change has to start or stop a real
 /// listener or worker rather than only repaint a radio button.
-pub fn open(db: Arc<Mutex<maple_db::Database>>, sync: Rc<SyncSupervisor>, is_dark: bool) {
+pub fn open(
+    db: Arc<Mutex<maple_db::Database>>,
+    cache: Arc<maple_db::ThumbnailCache>,
+    sync: Rc<SyncSupervisor>,
+    is_dark: bool,
+) {
     if SETTINGS.with(|s| s.borrow().is_none()) {
-        match build(db.clone(), sync.clone()) {
+        match build(db.clone(), cache.clone(), sync.clone()) {
             Ok(handle) => SETTINGS.with(|cell| *cell.borrow_mut() = Some(handle)),
             Err(e) => {
                 tracing::error!("Failed to build settings window: {e}");
@@ -66,7 +71,7 @@ pub fn open(db: Arc<Mutex<maple_db::Database>>, sync: Rc<SyncSupervisor>, is_dar
         if let Some(handle) = guard.as_ref() {
             let win = &handle.window;
             win.set_dark(is_dark);
-            populate(win);
+            populate(win, &cache);
             populate_sync(win, &db, &sync);
             if let Err(e) = win.show() {
                 tracing::error!("Failed to show settings window: {e}");
@@ -105,6 +110,7 @@ pub fn set_dark(dark: bool) {
 
 fn build(
     db: Arc<Mutex<maple_db::Database>>,
+    cache: Arc<maple_db::ThumbnailCache>,
     sync: Rc<SyncSupervisor>,
 ) -> Result<SettingsHandle, slint::PlatformError> {
     let window = SettingsWindow::new()?;
@@ -174,14 +180,11 @@ fn build(
     window.on_clear_thumbnail_cache({
         let w = window.as_weak();
         move || {
-            // The thumbnail cache path comes from settings; clearing means
-            // removing all files in the .thumbcache directory.
-            let settings = maple_state::Settings::load();
-            let cache_dir = settings.library_dir.join(".thumbcache");
-            let result = std::fs::remove_dir_all(&cache_dir)
-                .and_then(|_| std::fs::create_dir_all(&cache_dir));
+            // Other windows and workers keep using this same open database.
+            let result = cache.clear();
             if let Some(w) = w.upgrade() {
                 let msg = match result {
+                    Ok(_) if cache.directory().is_none() => "Temporary thumbnail cache cleared.".to_owned(),
                     Ok(_) => "Thumbnail cache cleared.".to_owned(),
                     Err(e) => format!("Failed to clear cache: {e}"),
                 };
@@ -196,12 +199,14 @@ fn build(
 }
 
 /// Populate the window with current settings values.
-fn populate(window: &SettingsWindow) {
+fn populate(window: &SettingsWindow, cache: &maple_db::ThumbnailCache) {
     let s = maple_state::Settings::load();
     window.set_library_dir(s.library_dir.to_string_lossy().into_owned().into());
     window.set_database_path(s.database_path.to_string_lossy().into_owned().into());
-    let cache = s.library_dir.join(".thumbcache");
-    window.set_cache_path(cache.to_string_lossy().into_owned().into());
+    window.set_cache_path(match cache.directory() {
+        Some(dir) => dir.to_string_lossy().into_owned().into(),
+        None => "Temporary (this session only)".into(),
+    });
     window.set_thumbnail_quality(
         SharedString::from(format!("{}%", s.thumbnails.quality))
     );
@@ -357,6 +362,10 @@ fn wire_sync(
         let pairing_timer = pairing_timer.clone();
         move || {
             let Some(w) = w.upgrade() else { return };
+            if let Some(reason) = sync.unavailable_reason() {
+                w.set_status_text(reason.into());
+                return;
+            }
             let deps = pairing_deps(&db, &sync);
 
             if let Err(e) = pairing.borrow_mut().open(&deps, maple_sync::now_ms()) {
@@ -509,39 +518,29 @@ fn persist_pairing(
     db: &Arc<Mutex<maple_db::Database>>,
     sync: &Rc<SyncSupervisor>,
     pairing: &Rc<RefCell<PairingController>>,
-) {
+) -> anyhow::Result<()> {
+    use anyhow::Context;
     let address = pairing.borrow().address().to_owned();
     let Some(outcome) = pairing.borrow_mut().take_outcome() else {
-        return;
+        return Ok(());
     };
 
     {
-        let mut trust = match sync.trust().lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Err(e) = trust.upsert_peer(TrustedPeer {
+        let mut trust = sync.trust().lock().unwrap_or_else(|e| e.into_inner());
+        trust.upsert_peer(TrustedPeer {
             device_id: outcome.device_id.clone(),
             key: outcome.key,
-            // Recorded here and nowhere else: it is how the worker finds the
-            // master on every later launch, with no code prompt.
             address: Some(address),
-        }) {
-            tracing::error!("Failed to store the pairing key: {e}");
-            return;
-        }
+        }).context("Maple could not save the pairing key")?;
     }
 
-    let guard = maple_db::lock_db(db);
-    if let Err(e) = guard.upsert_sync_peer(
+    maple_db::lock_db(db).upsert_sync_peer(
         &outcome.device_id,
         Some(outcome.name.as_str()),
-        // Relay stores nothing, so a pairing completed before the user has
-        // chosen a mode cannot start filling a disk.
+        // Relay stores nothing before the user chooses a mode.
         maple_state::PeerMode::Relay,
-    ) {
-        tracing::error!("Failed to record the paired device: {e}");
-    }
+    ).context("Maple saved the pairing key but could not record the paired device")?;
+    Ok(())
 }
 
 /// Forget a peer in both stores.
@@ -643,7 +642,10 @@ fn populate_sync(
     window.set_sync_peers(slint::ModelRc::new(slint::VecModel::from(items)));
     drop(guard);
 
-    let _ = sync;
+    if let Some(reason) = sync.unavailable_reason() {
+        window.set_sync_role_detail("Sync disabled".into());
+        window.set_status_text(reason.into());
+    }
 }
 
 /// The line under a peer that says what its mode is costing *here*, and
@@ -811,12 +813,15 @@ fn close_pairing(
 
     // Before anything else: a pairing this device completed as the initiator
     // is only in memory until this runs.
-    persist_pairing(db, sync, pairing);
+    let saved = persist_pairing(db, sync, pairing);
 
     window.set_pairing_open(false);
     window.set_pairing_entered(SharedString::new());
     window.set_pairing_own_code(SharedString::new());
-    if let Some(end) = pairing.borrow().ended() {
+    if let Err(err) = saved {
+        tracing::error!("Pairing could not finish: {err:#}");
+        window.set_status_text(format!("{err}. Check file permissions and pair again.").into());
+    } else if let Some(end) = pairing.borrow().ended() {
         window.set_status_text(SharedString::from(end.message()));
     }
     // A fresh pairing gives a servant the address and key its worker was

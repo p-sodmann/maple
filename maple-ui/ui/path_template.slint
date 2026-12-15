@@ -88,6 +88,7 @@ export component PathTemplateWindow inherits Window {
     in-out property <string> folder-template:   "";
     in-out property <string> filename-template: "";
     in property <string> preview-text: "";
+    in property <bool> save-failed: false;
 
     // ── Restructure existing library files ────────────────────────
     in-out property <bool>   confirm-open:        false;
@@ -289,13 +290,20 @@ export component PathTemplateWindow inherits Window {
                 if !root.restructuring && root.restructure-summary == "": HorizontalLayout {
                     padding: 15px;
                     spacing: 8px;
-                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.save-failed ? "Could not save. Check settings.toml and try again." : "";
+                        color: Theme.accent-text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
                     DialogButton {
                         text: "Cancel";
                         clicked => { root.close-requested(); }
                     }
                     DialogButton {
-                        text: "Save";
+                        text: root.save-failed ? "Retry" : "Save";
                         primary: true;
                         clicked => { root.save(); }
                     }

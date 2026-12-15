@@ -42,10 +42,22 @@ pub struct MissingOriginal {
     pub filename: String,
     /// The origin's name for the companion raw file, when it has one.
     pub raw_filename: Option<String>,
+    /// What the companion's bytes must hash to, once some device holding it
+    /// has hashed it. `None` means it is taken on the pairing's word.
+    pub raw_hash: Option<[u8; 32]>,
     /// What the origin says the file weighs. Advisory — used to log and to
     /// estimate, never trusted enough to skip verifying the bytes.
     pub file_size: i64,
 }
+
+/// A relayed photo that some device can still supply: one with no holdings
+/// at all (replicated by a build that predates them, so nothing is known) or
+/// with at least one device reporting its file present. A photo whose every
+/// holder has lost the file is *lost*, and asking for it again each pass
+/// cannot succeed. See V22 in `schema.rs`.
+pub(crate) const FILLABLE: &str = "(EXISTS (SELECT 1 FROM image_holdings h
+                    WHERE h.image_id = images.id AND h.state = 'present')
+          OR NOT EXISTS (SELECT 1 FROM image_holdings h WHERE h.image_id = images.id))";
 
 impl Database {
     /// Photos this device lists but does not hold, oldest row first.
@@ -61,22 +73,23 @@ impl Database {
     /// either one delete the other's photo. Importing the same card twice
     /// copies twice for the same reason.
     pub fn originals_to_fetch(&self, limit: usize) -> anyhow::Result<Vec<MissingOriginal>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, hash, filename, raw_path, file_size
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, hash, filename, raw_path, file_size, raw_hash
              FROM images
-             WHERE locality = 'remote' AND status = 'present'
+             WHERE locality = 'remote' AND status = 'present' AND {FILLABLE}
              ORDER BY id
              LIMIT ?1",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![limit as i64], |r| {
             Ok(MissingOriginal {
                 id: r.get(0)?,
-                hash: hash_from(r.get::<_, Vec<u8>>(1)?),
+                hash: r.get(1)?,
                 filename: r.get(2)?,
                 // The origin's *path*; only its final component is a name we
                 // can use here, and the rest describes a disk we cannot see.
                 raw_filename: r.get::<_, Option<String>>(3)?.as_deref().map(basename),
                 file_size: r.get(4)?,
+                raw_hash: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -94,15 +107,13 @@ impl Database {
     /// Distinct, because several rows can share a hash and one upload
     /// satisfies all of them.
     pub fn wanted_hashes(&self, limit: usize) -> anyhow::Result<Vec<[u8; 32]>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT DISTINCT hash FROM images
-             WHERE locality = 'remote' AND status = 'present'
+             WHERE locality = 'remote' AND status = 'present' AND {FILLABLE}
              ORDER BY id
              LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(hash_from(r.get::<_, Vec<u8>>(0)?))
-        })?;
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, [u8; 32]>(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -121,11 +132,11 @@ impl Database {
     /// installation marked remote without recording where it came from, which
     /// nothing writes today.
     pub fn remote_original_counts(&self) -> anyhow::Result<Vec<(Option<String>, i64)>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT origin_device, COUNT(*) FROM images
-             WHERE locality = 'remote' AND status = 'present'
+             WHERE locality = 'remote' AND status = 'present' AND {FILLABLE}
              GROUP BY origin_device",
-        )?;
+        ))?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
@@ -154,7 +165,7 @@ impl Database {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, hash, filename, raw_path, file_size
+                "SELECT id, hash, filename, raw_path, file_size, raw_hash
                  FROM images
                  WHERE hash = ?1 AND locality = 'remote' AND status = 'present'
                  ORDER BY id LIMIT 1",
@@ -162,10 +173,11 @@ impl Database {
                 |r| {
                     Ok(MissingOriginal {
                         id: r.get(0)?,
-                        hash: hash_from(r.get::<_, Vec<u8>>(1)?),
+                        hash: r.get(1)?,
                         filename: r.get(2)?,
                         raw_filename: r.get::<_, Option<String>>(3)?.as_deref().map(basename),
                         file_size: r.get(4)?,
+                        raw_hash: r.get(5)?,
                     })
                 },
             )
@@ -269,14 +281,6 @@ impl Database {
 /// `C:\photos\a.raf` land as `a.raf` on a Linux servant.
 fn basename(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-}
-
-fn hash_from(blob: Vec<u8>) -> [u8; 32] {
-    let mut hash = [0u8; 32];
-    if blob.len() == 32 {
-        hash.copy_from_slice(&blob);
-    }
-    hash
 }
 
 #[cfg(test)]

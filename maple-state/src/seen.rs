@@ -21,11 +21,9 @@
 //! Each stores the full 32-byte BLAKE3 content hashes of its members, both in
 //! memory and on disk.
 //!
-//! The set is **grow-only**, which is what lets [`SeenSet::merge_save_to_source`]
-//! be a read-merge-write with no locking and no conflict resolution: a union
-//! is the same operation whether it is combining two concurrent importers or
-//! folding one card's history into another's. Nothing ever removes a hash, so
-//! there is no delete for a merge to lose.
+//! The set is **grow-only**. Each merge takes an exclusive lock beside the
+//! record while reading, combining and replacing it. An atomic rename protects
+//! readers, but alone cannot stop two writers from losing one another's hashes.
 //!
 //! Membership queries are **exact** in both directions: [`SeenSet::contains`]
 //! answers from the hash set itself, so the only way two distinct images can
@@ -38,8 +36,8 @@
 //! correctness mechanism — the hash set alone is already O(1).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
+use std::path::Path;
 
 /// Number of hash functions for the bloom filter.
 const K: u32 = 7;
@@ -56,11 +54,6 @@ const VERSION: u32 = 1;
 /// imported. [`SeenSet::insert`] refuses it on the way in, and the loader
 /// drops it on the way out of a file that already caught it.
 const UNHASHED: [u8; 32] = [0u8; 32];
-
-/// Makes scratch filenames unique within one process; the pid separates
-/// processes. Two importers saving at the same moment must not end up
-/// writing the same temp file out from under each other.
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Which of the two per-medium records a load or save is talking about.
 ///
@@ -182,17 +175,13 @@ impl SeenSet {
     /// ejected card mid-write leaves the previous record intact rather than
     /// a truncated one.
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let tmp = scratch_path(path);
-        std::fs::write(&tmp, self.to_bytes())?;
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(&self.to_bytes())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -237,7 +226,37 @@ impl SeenSet {
     /// One half of [`Self::merge_save_to_source`]: reload `path`, union
     /// `self` into it, write it back.
     fn merge_save_into(&self, path: &Path) -> anyhow::Result<()> {
-        let mut merged = Self::load_from(path);
+        // A lock on the record itself would stay with the old inode after
+        // replacement. Keep a stable sibling so waiting writers share it.
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("bin.lock"))?;
+        // File presence alone never means busy. The OS releases the lock on
+        // close or process exit. Briefly retry a competing writer, then let
+        // the other replica handle the update if the writer has stalled.
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match lock.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => break result?,
+            }
+        }
+        // A read-only lookup can fall back to the other record. A writer
+        // must never replace unreadable history with just this batch.
+        let mut merged = match std::fs::read(path) {
+            Ok(data) => Self::parse(&data)
+                .ok_or_else(|| anyhow::anyhow!("invalid history file {}", path.display()))?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::new(),
+            Err(err) => return Err(err.into()),
+        };
         merged.merge(self);
         merged.save_to(path)
     }
@@ -363,7 +382,7 @@ impl SeenSet {
             return None;
         }
         let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-        if data.len() < 8 + count * 32 {
+        if data.len() != count.checked_mul(32)?.checked_add(8)? {
             return None;
         }
         let mut hashes = HashSet::with_capacity(count);
@@ -391,17 +410,6 @@ impl Default for SeenSet {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Scratch filename to stage an atomic replacement of `path` in.
-///
-/// Beside the target, so the rename stays within one filesystem, and unique
-/// per process *and* per call: concurrent importers must not stage into the
-/// same file, or one would rename the other's half-written bytes into place.
-fn scratch_path(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()))
 }
 
 // ── Bloom filter math ────────────────────────────────────────────
@@ -702,29 +710,61 @@ mod tests {
     }
 
     #[test]
-    fn two_importers_saving_at_once_both_survive() {
+    fn concurrent_importers_preserve_every_hash_in_both_records() {
         let card = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir().unwrap();
-
-        // Both loaded the same (empty) record, then each copied its own
-        // photos. Under the old load-modify-write the second save would
-        // overwrite the first and lose `first`.
-        let mut a = SeenSet::new();
-        a.insert(&fake_hash(10));
-        let mut b = SeenSet::new();
-        b.insert(&fake_hash(20));
-
-        a.merge_save_to_source(card.path(), library.path(), Record::Imported).unwrap();
-        b.merge_save_to_source(card.path(), library.path(), Record::Imported).unwrap();
-
-        let merged = SeenSet::load_for_source(card.path(), library.path(), Record::Imported);
-        assert!(merged.contains(&fake_hash(10)), "the first importer's photos were lost");
-        assert!(merged.contains(&fake_hash(20)));
-        assert_eq!(merged.len(), 2);
-
-        // And the replica saw the union too, not just the last writer.
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for id in 1..=8 {
+                let (card, library, barrier) = (card.path(), library.path(), &barrier);
+                scope.spawn(move || {
+                    let mut batch = SeenSet::new();
+                    batch.insert(&fake_hash(id));
+                    barrier.wait();
+                    assert!(batch.merge_save_to_source(card, library, Record::Imported).unwrap());
+                });
+            }
+        });
+        let medium = SeenSet::load_from(&card.path().join(Record::Imported.on_medium()));
         let replica = SeenSet::load_replica(library.path(), Record::Imported);
-        assert!(replica.contains(&fake_hash(10)) && replica.contains(&fake_hash(20)));
+        for id in 1..=8 {
+            assert!(medium.contains(&fake_hash(id)));
+            assert!(replica.contains(&fake_hash(id)));
+        }
+    }
+
+    #[test]
+    fn busy_record_falls_back_to_replica_and_stale_lock_file_does_not_block_retry() {
+        let card = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let path = card.path().join(Record::Imported.on_medium());
+        let lock = std::fs::File::create(path.with_extension("bin.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let mut batch = SeenSet::new();
+        batch.insert(&fake_hash(1));
+        assert!(!batch.merge_save_to_source(card.path(), library.path(), Record::Imported).unwrap());
+        assert!(!path.exists());
+        assert!(SeenSet::load_replica(library.path(), Record::Imported).contains(&fake_hash(1)));
+        drop(lock);
+        assert!(batch.merge_save_to_source(card.path(), library.path(), Record::Imported).unwrap());
+        assert!(SeenSet::load_from(&path).contains(&fake_hash(1)));
+    }
+
+    #[test]
+    fn malformed_medium_is_preserved_and_replica_still_accumulates() {
+        let card = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let path = card.path().join(Record::Imported.on_medium());
+        let mut invalid = SeenSet::new().to_bytes();
+        invalid.extend_from_slice(b"unexpected trailing bytes");
+        std::fs::write(&path, &invalid).unwrap();
+        for id in 1..=2 {
+            let mut batch = SeenSet::new();
+            batch.insert(&fake_hash(id));
+            assert!(!batch.merge_save_to_source(card.path(), library.path(), Record::Imported).unwrap());
+        }
+        assert_eq!(std::fs::read(path).unwrap(), invalid);
+        assert_eq!(SeenSet::load_replica(library.path(), Record::Imported).len(), 2);
     }
 
     #[test]

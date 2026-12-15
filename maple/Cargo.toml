@@ -10,6 +10,6 @@ tracing-subscriber = { workspace = true }
 
 [features]
 default = ["cpu"]
-# See maple-db/Cargo.toml for what each backend needs at build/run time.
+# See maple-embed/Cargo.toml for what each backend needs at build/run time.
 cpu = ["maple-ui/cpu"]
 gpu = ["maple-ui/gpu"]

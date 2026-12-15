@@ -18,11 +18,12 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use image::RgbImage;
+use maple_export::adaint::{self, Lut3d};
 use maple_export::adjust::Prepared;
-use maple_export::render::{render_view, View};
+use maple_export::render::{prepare, render_view, View};
 use maple_export::{Adjustments, Geometry, SourceRef};
 
 /// Long edge of the Fit-mode working copy.
@@ -33,6 +34,11 @@ const CACHE: usize = 3;
 pub(crate) struct Decoded {
     pub full: RgbImage,
     pub small: RgbImage,
+    /// The automatic-tone LUT, predicted from `full` — the whole photo at
+    /// full resolution, as the export predicts it — the first time a render
+    /// asks for it, then kept with the decode so dragging a slider or the
+    /// crop never runs the network again.
+    pub lut: OnceLock<Arc<Lut3d>>,
 }
 
 impl Decoded {
@@ -141,7 +147,7 @@ fn worker(rx: mpsc::Receiver<Request>, loader: Loader, deliver: impl Fn(Reply)) 
         } else {
             full.clone()
         };
-        let d = Arc::new(Decoded { full, small });
+        let d = Arc::new(Decoded { full, small, lut: OnceLock::new() });
         cache.push_back((src.path.clone(), index, d.clone()));
         while cache.len() > CACHE {
             cache.pop_front();
@@ -155,7 +161,12 @@ fn worker(rx: mpsc::Receiver<Request>, loader: Loader, deliver: impl Fn(Reply)) 
             let (ow, oh) = d.dims();
             let image = req.view.map(|(view, w, h, full)| {
                 let src = if full { &d.full } else { &d.small };
-                let prep = req.adjustments.map(|a| Prepared::new(&a));
+                // Without the model (not fetched yet) the preview draws
+                // without Auto rather than not at all; an export refuses.
+                let prep = req.adjustments.map(|a| {
+                    prepare(&a, || adaint::installed().map(|m| d.lut.get_or_init(|| m.lut_for_rgb8(&d.full)).clone()))
+                        .unwrap_or_else(|_| Prepared::new(&a))
+                });
                 render_view(src, ow, oh, &req.geometry, view, w.max(1), h.max(1), prep.as_ref(), [24, 22, 20])
             });
             deliver(Reply::Rendered { seq: req.seq, index: req.index, dims: (ow, oh), image });

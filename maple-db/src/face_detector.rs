@@ -1,8 +1,8 @@
 //! Face detection and embedding pipeline — public API.
 //!
 //! This module keeps a stable public surface (`FaceDetector`, `FaceTagger`,
-//! `DetectedFace`, `spawn_face_tagger`) while delegating all inference to the
-//! modular [`crate::models`] framework.
+//! `DetectedFace`, `spawn_face_tagger`) while delegating all inference to
+//! `maple-embed` (re-exported as [`crate::models`]).
 //!
 //! # Upgrading from tract-onnx
 //!
@@ -29,15 +29,7 @@ use crate::{models, Database};
 
 // ── Public types ───────────────────────────────────────────────────────────────
 
-/// A single face detected in an image.
-pub struct DetectedFace {
-    /// Normalised bounding box `[x1, y1, x2, y2]` each in `[0, 1]`.
-    pub bbox: [f32; 4],
-    /// L2-normalised 512-dim ArcFace embedding, or empty if no embedder configured.
-    pub embedding: Vec<f32>,
-    /// Detector confidence score.
-    pub confidence: f32,
-}
+pub use maple_embed::DetectedFace;
 
 // ── FaceDetector ──────────────────────────────────────────────────────────────
 
@@ -120,6 +112,11 @@ impl FaceTagger {
     /// Signal the thread to stop after the current image.
     pub fn stop(&self) {
         self.handle.stop();
+    }
+
+    /// The underlying worker, for an owner that waits for it to finish.
+    pub fn into_worker(self) -> crate::worker::WorkerHandle {
+        self.handle
     }
 }
 

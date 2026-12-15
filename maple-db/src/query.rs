@@ -66,6 +66,9 @@ pub struct SearchQuery {
     /// mode that sends nothing. Off by default: the rows are real library
     /// entries and hiding them by default would be its own surprise.
     pub local_only: bool,
+    /// Show only relayed photos whose every holder has lost the file — the
+    /// set "Remove lost photos" acts on.
+    pub lost_only: bool,
 }
 
 /// The `WHERE`-clause half of a [`SearchQuery`] — everything that narrows
@@ -80,6 +83,7 @@ pub(crate) struct Filters {
     pub collection_id: Option<i64>,
     pub person_id: Option<i64>,
     pub local_only: bool,
+    pub lost_only: bool,
 }
 
 impl SearchQuery {
@@ -89,6 +93,7 @@ impl SearchQuery {
             collection_id: self.collection_id,
             person_id: self.person_id,
             local_only: self.local_only,
+            lost_only: self.lost_only,
         }
     }
 
@@ -118,6 +123,12 @@ impl SearchQuery {
     /// Restrict the listing to photos this device actually holds.
     pub fn with_local_only(mut self, local_only: bool) -> Self {
         self.local_only = local_only;
+        self
+    }
+
+    /// Restrict the listing to photos no device can supply any more.
+    pub fn with_lost_only(mut self, lost_only: bool) -> Self {
+        self.lost_only = lost_only;
         self
     }
 
