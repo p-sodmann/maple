@@ -14,7 +14,7 @@ use crate::CollectionChip;
 /// the last known filter badge intact while the listing can still update.
 pub struct LibraryCounts {
     pub total: Option<usize>,
-    pub remote: anyhow::Result<i64>,
+    pub remote: anyhow::Result<maple_db::RemoteCounts>,
 }
 
 /// Keep the rows and their optional total together. A failed read must
@@ -29,8 +29,7 @@ pub fn search_library(
     let counts = if with_total {
         Some(LibraryCounts {
             total: guard.count_images(query)?,
-            remote: guard.remote_original_counts()
-                .map(|counts| counts.into_iter().map(|(_, n)| n).sum()),
+            remote: guard.remote_counts(),
         })
     } else {
         None

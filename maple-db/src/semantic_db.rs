@@ -208,17 +208,10 @@ impl Database {
             ""
         };
         let sql = format!(
-            "SELECT i.id, i.path, i.added_at, i.status,
-                    i.filename, i.taken_at, i.make, i.model, i.lens,
-                    i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, i.orientation, i.raw_path, i.hash,
-                    i.stack_id,
-                    CASE WHEN i.stack_id IS NOT NULL THEN
-                        (SELECT COUNT(*) FROM images sc
-                         WHERE sc.stack_id = i.stack_id AND sc.status = 'present')
-                    ELSE NULL END AS stack_size
+            "SELECT {columns}
              FROM images i
-             WHERE i.id IN ({placeholders}) AND i.status = 'present'{coll_clause}"
+             WHERE i.id IN ({placeholders}) AND i.status = 'present'{coll_clause}",
+            columns = crate::listing::IMAGE_COLUMNS,
         );
 
         let mut sql_params: Vec<Value> = ids.iter().map(|id| Value::Integer(*id)).collect();

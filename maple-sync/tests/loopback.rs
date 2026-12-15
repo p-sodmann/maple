@@ -27,7 +27,7 @@ use maple_sync::pairing::{PairError, PairOutcome, MAX_ATTEMPTS};
 use maple_sync::protocol::{route, ErrorCode};
 use maple_sync::trust::TrustedPeer;
 use maple_sync::{
-    Clock, Initiator, PairCode, PairingSlot, RandomSource, SharedRandom, SyncClient, SyncServer,
+    Clock, Initiator, PairCode, PairingSlot, PeerKey, RandomSource, SharedRandom, SyncClient, SyncServer,
     TrustStore,
 };
 
@@ -2449,6 +2449,115 @@ fn a_refused_upload_is_answered_rather_than_hung_up_on() {
     let moved = move_files(&servant, &client, &outcome.key, PeerMode::Partial);
     assert_eq!(moved.uploaded, 1, "the next photo still crosses");
     assert!(master.install.db().row_wanting(&wanted_hash).unwrap().is_none());
+}
+
+/// A servant with a JPEG and its RAF, the RAF's hash recorded or not, and
+/// the master told about both.
+fn servant_with_a_pair(
+    master: &Master,
+    servant: &Install,
+    client: &SyncClient,
+    key: &PeerKey,
+    hashed: bool,
+) -> ([u8; 32], [u8; 32]) {
+    let display = servant.library_dir().join("DSCF0002.JPG");
+    let raw = servant.library_dir().join("DSCF0002.RAF");
+    std::fs::write(&display, b"the embedded preview").unwrap();
+    std::fs::write(&raw, b"the raw negative").unwrap();
+    let hash = maple_import::content_hash(&display).unwrap();
+    let raw_hash = maple_import::content_hash(&raw).unwrap();
+    servant.db().insert_image_with_raw(&display, &hash, 20, Some(&raw)).unwrap();
+    if hashed {
+        let id = servant.db().image_id_for_path(&display).unwrap().unwrap();
+        servant.db().record_raw_hashes(&[(id, raw, raw_hash)]).unwrap();
+    }
+    sync_metadata(master, servant, client, key);
+    (hash, raw_hash)
+}
+
+fn masters_raw_hash(master: &Master, hash: &[u8; 32]) -> Option<[u8; 32]> {
+    let db = master.install.db();
+    let path = db.blob_path(hash, false).unwrap().expect("the photo was filed");
+    let id = db.image_id_for_path(&path).unwrap().unwrap();
+    db.raw_hash_of(id).unwrap()
+}
+
+/// A companion is checked like the display file once its hash is known, and
+/// a refusal is answered, so the pass carries on.
+#[test]
+fn a_corrupted_companion_is_refused() {
+    let clock = TestClock::new();
+    let master = Master::start(&clock, seeded(126));
+    let servant = Install::new("Laptop");
+    let client = client(&master, &servant, &clock, seeded(127));
+    let outcome = pair(&master, &servant, &client, &clock, "482107", "314159").unwrap();
+    let (hash, raw_hash) = servant_with_a_pair(&master, &servant, &client, &outcome.key, true);
+    assert_eq!(master.install.db().row_wanting(&hash).unwrap().unwrap().raw_hash, Some(raw_hash));
+
+    // Larger than a socket buffer, so the answer has to wait for the body.
+    let garbage = vec![0x5Au8; 4 * 1024 * 1024];
+    let failure = client
+        .upload_orig(&outcome.key, &hash, true, Some("RAF"), &mut &garbage[..])
+        .expect_err("not the negative this photo has");
+    assert_eq!(failure.code, Some(ErrorCode::BadRequest), "{failure}");
+    assert_eq!(failure.kind, FailureKind::Unreachable, "one bad file is not a broken pairing");
+
+    let moved = move_files(&servant, &client, &outcome.key, PeerMode::Partial);
+    assert_eq!(moved.uploaded, 1, "the real negative still crosses");
+    assert_eq!(photos_in(&master.install.library_dir()), vec!["DSCF0002.JPG", "DSCF0002.RAF"]);
+    assert_eq!(masters_raw_hash(&master, &hash), Some(raw_hash));
+}
+
+/// Before any device has hashed a companion it crosses on the pairing's
+/// word, and the receiver remembers what arrived.
+#[test]
+fn an_unhashed_companion_is_remembered_by_the_receiver() {
+    let clock = TestClock::new();
+    let master = Master::start(&clock, seeded(128));
+    let servant = Install::new("Laptop");
+    let client = client(&master, &servant, &clock, seeded(129));
+    let outcome = pair(&master, &servant, &client, &clock, "482107", "314159").unwrap();
+    let (hash, raw_hash) = servant_with_a_pair(&master, &servant, &client, &outcome.key, false);
+    assert_eq!(master.install.db().row_wanting(&hash).unwrap().unwrap().raw_hash, None);
+
+    let moved = move_files(&servant, &client, &outcome.key, PeerMode::Partial);
+    assert_eq!(moved.uploaded, 1);
+    assert_eq!(masters_raw_hash(&master, &hash), Some(raw_hash));
+}
+
+/// Downloads check the companion too, and skip the whole photo rather than
+/// adopting it without its negative, which would never be asked for again.
+#[test]
+fn a_servant_refuses_a_companion_that_changed_since_it_was_hashed() {
+    let clock = TestClock::new();
+    let master = Master::start(&clock, seeded(130));
+    let servant = Install::new("Laptop");
+    let client = client(&master, &servant, &clock, seeded(131));
+    let outcome = pair(&master, &servant, &client, &clock, "482107", "314159").unwrap();
+
+    let display = master.install.library_dir().join("DSCF0003.JPG");
+    let raw = master.install.library_dir().join("DSCF0003.RAF");
+    std::fs::write(&display, b"the embedded preview").unwrap();
+    std::fs::write(&raw, b"the raw negative").unwrap();
+    let hash = maple_import::content_hash(&display).unwrap();
+    let raw_hash = maple_import::content_hash(&raw).unwrap();
+    {
+        let db = master.install.db();
+        db.insert_image_with_raw(&display, &hash, 20, Some(&raw)).unwrap();
+        let id = db.image_id_for_path(&display).unwrap().unwrap();
+        db.record_raw_hashes(&[(id, raw.clone(), raw_hash)]).unwrap();
+    }
+    sync_metadata(&master, &servant, &client, &outcome.key);
+
+    std::fs::write(&raw, b"a negative damaged on disk").unwrap();
+    let moved = move_files(&servant, &client, &outcome.key, PeerMode::Full);
+    assert_eq!((moved.downloaded, moved.skipped), (0, 1));
+    assert!(photos_in(&servant.library_dir()).is_empty());
+
+    std::fs::write(&raw, b"the raw negative").unwrap();
+    let moved = move_files(&servant, &client, &outcome.key, PeerMode::Full);
+    assert_eq!(moved.downloaded, 1, "the next pass takes the restored file");
+    assert_eq!(photos_in(&servant.library_dir()), vec!["DSCF0003.JPG", "DSCF0003.RAF"]);
 }
 
 #[test]

@@ -399,6 +399,7 @@ pub fn load_thumbs(
                         // caller already resolved, so there is no "cannot
                         // fetch" state to report.
                         held_on: SharedString::default(),
+                        lost: false,
                         stack_size: 0,
                         score: SharedString::default(),
                         selected: false,

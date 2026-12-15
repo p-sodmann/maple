@@ -65,7 +65,7 @@ mod poison_tests {
         assert_eq!(rows.len(), 1);
         let counts = counts.unwrap();
         assert_eq!(counts.total, Some(1));
-        assert_eq!(counts.remote.unwrap(), 0);
+        assert_eq!(counts.remote.unwrap(), maple_db::RemoteCounts::default());
         let (_, next_counts) = super::images::search_library(&db, &SearchQuery::default(), false).unwrap();
         assert!(next_counts.is_none());
         assert_eq!(super::collections::load_entries(&db).unwrap().entries.len(), 1);

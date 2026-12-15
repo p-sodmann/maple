@@ -26,6 +26,9 @@ export struct ThumbItem {
     // replicates a servant's metadata, holds none of its files, and has no
     // route to go and get them.
     held-on: string,
+    // Every device that held the file reported it missing; `held-on` then
+    // names the device that lost it.
+    lost: bool,
     stack-size: int,
     score: string,
     selected: bool,
@@ -79,13 +82,13 @@ component LibraryTile inherits Rectangle {
                 spacing: 4px;
                 alignment: center;
                 Text {
-                    text: "☁";
+                    text: root.item.lost ? "⚠" : "☁";
                     color: Theme.dim-fg;
                     font-size: 20px;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "held on\n" + root.item.held-on;
+                    text: (root.item.lost ? "lost on\n" : "held on\n") + root.item.held-on;
                     color: Theme.dim-fg;
                     font-size: 11px;
                     horizontal-alignment: center;

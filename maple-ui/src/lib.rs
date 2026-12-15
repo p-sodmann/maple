@@ -146,6 +146,9 @@ pub fn run() -> anyhow::Result<()> {
             .spawn()?,
     );
 
+    // Hashes each companion raw once, so a sync transfer can verify it.
+    workers.adopt(maple_db::spawn_raw_hasher(db.clone())?);
+
     if settings.stacks.enabled {
         workers.adopt(maple_db::spawn_hasher(db.clone(), settings.stacks.clone(), Some(cache.clone())));
     }
@@ -340,6 +343,50 @@ fn wire_toggles(window: &AppWindow, ctx: &AppCtx) -> Arc<Mutex<FaceTaggerSlot>> 
             let on = !w.get_local_only_on();
             w.set_local_only_on(on);
             current_query.borrow_mut().local_only = on;
+            grid.load(current_query.borrow().clone());
+            resync_selection();
+        }
+    });
+
+    // "Lost": relayed photos no device can supply any more. Same reasoning as
+    // "Hide Remote" for filtering the query rather than the model.
+    window.on_toggle_lost_only({
+        let w = ctx.window.clone();
+        let grid = ctx.grid.clone();
+        let current_query = ctx.current_query.clone();
+        let resync_selection = ctx.resync_selection.clone();
+        move || {
+            let Some(w) = w.upgrade() else { return };
+            let on = !w.get_lost_only_on();
+            w.set_lost_only_on(on);
+            current_query.borrow_mut().lost_only = on;
+            grid.load(current_query.borrow().clone());
+            resync_selection();
+        }
+    });
+
+    // The user's decision to give up on lost photos. Tombstoned, so every
+    // paired device drops them too; the database re-checks that each one is
+    // still lost, so a file found again since the grid was drawn survives.
+    window.on_remove_lost_photos({
+        let w = ctx.window.clone();
+        let db = ctx.db.clone();
+        let grid = ctx.grid.clone();
+        let current_query = ctx.current_query.clone();
+        let resync_selection = ctx.resync_selection.clone();
+        move || {
+            let removed = {
+                let guard = maple_db::lock_db(&db);
+                guard.lost_photo_ids().and_then(|ids| guard.remove_lost_photos(&ids))
+            };
+            match removed {
+                Ok(n) => tracing::info!("Removed {n} lost photos"),
+                Err(err) => tracing::warn!("Cannot remove lost photos: {err:#}"),
+            }
+            if let Some(w) = w.upgrade() {
+                w.set_lost_only_on(false);
+            }
+            current_query.borrow_mut().lost_only = false;
             grid.load(current_query.borrow().clone());
             resync_selection();
         }

@@ -254,9 +254,14 @@ single binary; the backend is fixed at compile time.
   - **The receiver verifies.** A display file's hash is in the (signed) URL and is
     checked against the bytes before anything is written into a library. That content
     address is *why* the upload route can sign an empty body and stream a 100 MB raw to
-    disk instead of buffering it to check a MAC. A **companion raw is unverifiable** —
-    the schema hashes the display file only — and is accepted on the pairing's word; an
-    `images.raw_hash` column would close that.
+    disk instead of buffering it to check a MAC. A **companion raw** is checked against
+    `images.raw_hash` (V22, replicated, `maple-db/src/raw_hashes.rs`) on both sides; a
+    mismatch is `BadRequest` on upload and skips the whole photo on download, since
+    adopting without the companion clears `raw_path` for good. Until some device has
+    hashed it (`spawn_raw_hasher`, the only local writer, reading outside the mutex) a
+    companion is accepted on the pairing's word, and the receiver records what arrived
+    (`note_received_raw_hash`). A newer row without a raw hash never erases a known one
+    (`COALESCE` in `update_row`), and the device that kept it re-stamps the row.
   - **Only a row that is already waiting can be filled in.** `Database::row_wanting`
     gates every upload, so a paired peer can complete a photo this library already
     replicated the metadata of and cannot invent, replace or misplace one. The
@@ -270,8 +275,8 @@ single binary; the backend is fixed at compile time.
     authority (it is holding the file and offering it), so an upload is itself the
     news; only the **extension** is taken from it, carried as `?raw=1&ext=RAF` and
     validated by `route::sanitise_ext` because it becomes part of a filename here.
-    `row_wanting` still gates the row, and companion bytes were *already* unverifiable
-    and taken on the pairing's word — an `images.raw_hash` column is what closes both.
+    `row_wanting` still gates the row, and a companion whose hash is known is verified
+    whatever the row said about its existence.
   - **Rename and adopt happen under one database lock.** The 60-second scanner inserts
     any file no row claims and `images.path` is UNIQUE, so a scan landing between the
     two would take the path and leave `adopt_original` failing on the constraint. Bytes
@@ -307,13 +312,20 @@ single binary; the backend is fixed at compile time.
   asking for. Without that case it could only be learned at INSERT, so a servant that
   acquired a companion after the photo first replicated left the master NULL forever and
   `blob_upload` refused every `?raw=1` with BadRequest.
-- **Known gap: `missing` does not replicate.** `status` is machine-local, the scanner's
-  `mark_missing` writes no tombstone, `collect_images` sends rows whatever their status,
-  and `apply` inserts every new row as `present` + `remote`. So a photo whose file
-  vanishes on its origin stays `present` on every peer, drawn as "held on <device>",
-  with no way to be filled. Not designed away yet; it is how the staged-original
-  phantoms (`repair-staging`) outlived their files, and any other file deleted out from
-  under the library on one device does the same.
+- **File availability replicates as holdings, not as `status`** (`maple-db/src/holdings.rs`,
+  V22 `image_holdings`). `status` stays machine-local. Each device publishes one stamped
+  row per photo it keeps locally (`present` | `missing`), and only ever its own rows, so
+  two devices holding the same photo cannot hide each other's copies. The rows are a
+  projection of `status` written by `Database::publish_holdings`, which the scanner calls
+  after every complete pass; do not write holdings anywhere else. A pass that would
+  publish at least 50 new losses that are also over a fifth of the local library
+  publishes none of them (an empty mount point looks exactly like that). A remote photo
+  whose every holder reports `missing` is **lost**: `LibraryImage::lost`, drawn "lost on
+  <device>", left out of `originals_to_fetch`/`wanted_hashes` (`sync::originals::FILLABLE`),
+  listed by the header's "Lost" filter, and removed only by the user's two-click "Remove
+  lost photos" (`Database::remove_lost_photos`, which re-checks the predicate and
+  tombstones). A row with no holdings at all came from a build before V22 and is treated
+  as fillable. Holdings changed the wire format: `PROTOCOL_VERSION` is 2.
 - **The two ends of one link do not mean the same thing by a mode.** `PeerMode` is the
   *servant's* choice and governs both directions (`worker::peer_mode`), and **Relay is
   the pairing default on both sides** (`persist_pairing`, in `settings_window.rs` and
@@ -964,7 +976,7 @@ single binary; the backend is fixed at compile time.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database
-- SQLite in WAL mode, schema versioned via `PRAGMA user_version` (currently v21).
+- SQLite in WAL mode, schema versioned via `PRAGMA user_version` (currently v22).
 - The local V21 tables `pending_moves` and `import_receipts` support recovery across
   restarts. See [the architecture plan](docs/architecture-plan.md#recovery-behavior).
   When moving a file, update its receipt in the same transaction as the image row.

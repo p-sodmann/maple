@@ -50,6 +50,9 @@ pub enum Source {
         /// user could act on.
         held_on: String,
     },
+    /// A relayed photo whose every holder reported its file missing. Nothing
+    /// is fetched: every device would answer that it does not have it.
+    Lost { held_on: String },
 }
 
 /// Decode `path` at full resolution on a background thread and display it in
@@ -72,6 +75,10 @@ pub fn load_full_image(source: Source, window: slint::Weak<DetailWindow>) {
             Source::Master { blobs, hash, origin_path, held_on } => {
                 fetch_and_decode(blobs, hash, origin_path, held_on)
             }
+            Source::Lost { held_on } => Err(format!(
+                "This photo's file was lost on {held_on}, and no other device has a copy. \
+                 Restore the file there, or remove the photo with Lost → Remove lost photos."
+            )),
         }) {
             Budgeted::Done(result) => result,
             Budgeted::TimedOut => Err("Image took too long to load".to_owned()),

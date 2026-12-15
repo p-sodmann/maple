@@ -554,11 +554,12 @@ mod tests {
 
     #[test]
     fn a_record_becomes_a_device() {
+        let protocol = PROTOCOL_VERSION.to_string();
         let device = describe(
             &properties(&[
                 (txt::DEVICE_ID, "dev-master"),
                 (txt::NAME, "Studio"),
-                (txt::PROTOCOL, "1"),
+                (txt::PROTOCOL, &protocol),
             ]),
             &[v4("192.168.1.20")],
             7645,

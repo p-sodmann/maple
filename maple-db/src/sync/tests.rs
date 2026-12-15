@@ -422,6 +422,134 @@ fn a_file_missing_on_one_device_stays_present_on_the_other() {
     );
 }
 
+fn holding_states(db: &Database) -> Vec<(String, String)> {
+    let mut stmt = db
+        .conn
+        .prepare("SELECT device_id, state FROM image_holdings ORDER BY device_id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    rows
+}
+
+/// The fact a peer *can* use: not "missing" (that is B's disk), but "the
+/// device that held this file no longer does".
+#[test]
+fn a_lost_file_is_reported_to_the_other_device() {
+    let mut p = Pair::new();
+    let path = PathBuf::from("/photos/a.jpg");
+    p.a.insert_image(&path, &hash(1), 1024).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    let a_dev = p.a.device_id().to_owned();
+    assert_eq!(holding_states(&p.b), [(a_dev.clone(), "present".into())]);
+
+    p.a.mark_missing(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(holding_states(&p.b), [(a_dev.clone(), "missing".into())]);
+
+    // B holds no copy, so it publishes nothing of its own about this photo.
+    p.b.publish_holdings().unwrap();
+    assert_eq!(holding_states(&p.b).len(), 1);
+
+    p.a.mark_present(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(holding_states(&p.b), [(a_dev, "present".into())]);
+}
+
+/// Asking for a file nobody holds cannot succeed, so a lost photo leaves the
+/// transfer queues, and comes back the moment its holder finds it again.
+#[test]
+fn a_lost_photo_is_not_requested() {
+    let mut p = Pair::new();
+    let path = PathBuf::from("/photos/a.jpg");
+    p.a.insert_image(&path, &hash(1), 1024).unwrap();
+    p.a.insert_image(&PathBuf::from("/photos/unknown.jpg"), &hash(2), 1024).unwrap();
+    // Only the first photo's holding is published; the second stands in for a
+    // row replicated by a build that predates holdings.
+    p.a.publish_holdings().unwrap();
+    p.a.conn
+        .execute("DELETE FROM image_holdings WHERE image_id = (SELECT id FROM images WHERE hash = ?1)",
+                 [hash(2).as_slice()])
+        .unwrap();
+    p.converge();
+    let queued = |db: &Database| {
+        (db.originals_to_fetch(10).unwrap().len(), db.wanted_hashes(10).unwrap().len(),
+         db.remote_original_counts().unwrap().iter().map(|(_, n)| *n).sum::<i64>())
+    };
+    assert_eq!(queued(&p.b), (2, 2, 2));
+
+    p.a.mark_missing(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(queued(&p.b), (1, 1, 1), "only the photo nobody reported on is still asked for");
+
+    p.a.mark_present(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(queued(&p.b), (2, 2, 2));
+}
+
+/// A raw hash is a content fact: an edit made where the hash was not yet
+/// known must not erase it, whichever way the two sides sync first.
+#[test]
+fn a_raw_hash_survives_a_newer_edit_that_lacked_it() {
+    for a_first in [true, false] {
+        let mut p = Pair::new();
+        let jpg = PathBuf::from("/photos/a.jpg");
+        let raf = PathBuf::from("/photos/a.raf");
+        p.a.insert_image_with_raw(&jpg, &hash(1), 10, Some(&raf)).unwrap();
+        p.converge();
+
+        let a_id = p.a.image_id_for_path(&jpg).unwrap().unwrap();
+        p.a.record_raw_hashes(&[(a_id, raf.clone(), [5; 32])]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // B edits the photo without having heard of the hash.
+        let b_id: i64 = p.b.conn.query_row("SELECT id FROM images", [], |r| r.get(0)).unwrap();
+        let stack = p.b.create_stack().unwrap();
+        p.b.set_image_stack(b_id, Some(stack)).unwrap();
+
+        if a_first {
+            p.a_to_b();
+        } else {
+            p.b_to_a();
+        }
+        p.converge();
+
+        assert_eq!(p.a.raw_hash_of(a_id).unwrap(), Some([5; 32]), "a_first = {a_first}");
+        assert_eq!(p.b.raw_hash_of(b_id).unwrap(), Some([5; 32]), "a_first = {a_first}");
+        assert_eq!(projection(&p.a), projection(&p.b));
+    }
+}
+
+/// Two devices holding the same photo each say so, and one losing its copy
+/// cannot hide the other's.
+#[test]
+fn each_device_reports_its_own_copy_of_a_shared_photo() {
+    let mut p = Pair::new();
+    p.a.insert_image(&PathBuf::from("/a/x.jpg"), &hash(7), 1024).unwrap();
+    p.b.insert_image(&PathBuf::from("/b/x.jpg"), &hash(7), 1024).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.b.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(count(&p.a, "images"), 1, "the same bytes unify");
+
+    p.b.mark_missing(&PathBuf::from("/b/x.jpg")).unwrap();
+    p.b.publish_holdings().unwrap();
+    p.converge();
+
+    let (a_dev, b_dev) = (p.a.device_id().to_owned(), p.b.device_id().to_owned());
+    let mut expected = vec![(a_dev, "present".to_owned()), (b_dev, "missing".to_owned())];
+    expected.sort();
+    assert_eq!(holding_states(&p.a), expected);
+    assert_eq!(holding_states(&p.b), expected);
+}
+
 /// §3.5: a photo that arrives from a peer is a real library entry whose bytes
 /// happen to be elsewhere.
 #[test]
@@ -903,6 +1031,32 @@ fn random_edit(db: &Database, rng: &mut Rng, tag: &str) {
                 let _ = db.assign_face_to_person(f, Some(p));
             }
         }
+    }
+
+    // A file this device holds comes and goes. Holdings are published the
+    // way the scanner publishes them: in a sweep after the status change.
+    if rng.below(3) == 0 {
+        if let Some(id) = pick(db, "images", rng) {
+            let row: Option<(String, String, String)> = db
+                .conn
+                .query_row(
+                    "SELECT path, status, locality FROM images WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            if let Some((path, status, locality)) = row {
+                if locality == "local" {
+                    let path = PathBuf::from(path);
+                    let _ = if status == "present" {
+                        db.mark_missing(&path)
+                    } else {
+                        db.mark_present(&path)
+                    };
+                }
+            }
+        }
+        db.publish_holdings().unwrap();
     }
 }
 

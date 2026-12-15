@@ -964,8 +964,12 @@ fn decode_thumbs(
 /// always will be, because a master runs no client and has no route to a
 /// servant. Anything that changes it — pairing, a role switch — goes through
 /// `SyncSupervisor::restart`, which is also what writes the handle.
+///
+/// A lost photo (every holder reported its file missing) names its origin
+/// too, whatever the link: asking would fail on any device, so the tile says
+/// so instead of waiting out a fetch.
 fn held_on(rec: &LibraryImage, blobs: &crate::remote::RemoteBlobs) -> String {
-    if !rec.locality.is_remote() || blobs.has_master() {
+    if !rec.locality.is_remote() || (blobs.has_master() && !rec.lost) {
         return String::new();
     }
     blobs.peer_name(rec.origin_device.as_deref())
@@ -983,6 +987,7 @@ fn same_tile(old: &LibraryImage, new: &LibraryImage) -> bool {
         && old.status == new.status
         && old.locality == new.locality
         && old.origin_device == new.origin_device
+        && old.lost == new.lost
         && old.meta.filename == new.meta.filename
         && old.stack_size == new.stack_size
         && score_caption(old.search_hit.as_ref()) == score_caption(new.search_hit.as_ref())
@@ -996,6 +1001,7 @@ fn placeholder_item(rec: &LibraryImage, selected: bool) -> ThumbItem {
         loaded: false,
         unsupported: false,
         held_on: SharedString::from(held_on(rec, &crate::remote::blobs())),
+        lost: rec.lost,
         stack_size: rec.stack_size.unwrap_or(0) as i32,
         score: SharedString::from(score_caption(rec.search_hit.as_ref())),
         selected,
@@ -1245,10 +1251,10 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         // A genuine empty result can replace the old view on retry.
-        let counts = LibraryCounts { total: Some(0), remote: Ok(0) };
+        let counts = LibraryCounts { total: Some(0), remote: Ok(Default::default()) };
         assert!(page_result(Ok((Vec::new(), Some(counts))), &tx).unwrap().is_empty());
         assert!(matches!(rx.try_recv(), Ok(GridMsg::Counts(LibraryCounts {
-            total: Some(0), remote: Ok(0)
+            total: Some(0), remote: Ok(maple_db::RemoteCounts { remote: 0, lost: 0 })
         }))));
     }
 
@@ -1280,6 +1286,7 @@ mod tests {
             search_hit: None,
             locality: Locality::Local,
             origin_device: None,
+            lost: false,
         }
     }
 

@@ -594,7 +594,7 @@ fn count_index_width_experiment() {
 
         // Filtered counts must not be collateral damage of the hint.
         for (fname, cid, pid) in [("collection", Some(1i64), None), ("person", None, Some(1i64))] {
-            let (fw, params) = crate::listing::all_from_where(crate::listing::Entry::Index, &crate::query::Filters { collection_id: cid, person_id: pid, local_only: false });
+            let (fw, params) = crate::listing::all_from_where(crate::listing::Entry::Index, &crate::query::Filters { collection_id: cid, person_id: pid, local_only: false, lost_only: false });
             let plain = format!("SELECT COUNT(*) {fw}");
             let hinted = plain.replacen("FROM images i", "FROM images i NOT INDEXED", 1);
             for (label, sql) in [("plain", &plain), ("NOT INDEXED", &hinted)] {

@@ -135,6 +135,15 @@ impl LibraryScanner {
         let changes = with_library_paths(&self.db, || self.reconcile(after_snapshot));
         // Release the path lock before starting more work or invoking callers.
         let Some((inserted, updated)) = changes else { return };
+        // Publish after a complete reconciliation only: an aborted pass has
+        // not looked at the disk, so it has nothing to say about it.
+        match crate::lock_db(&self.db).publish_holdings() {
+            Ok(report) if report.published > 0 => {
+                tracing::debug!("Library scan: published {} file holdings", report.published)
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Library scan: cannot publish file holdings: {e:#}"),
+        }
         if inserted > 0
             && let Some(filler) = &self.metadata
         {

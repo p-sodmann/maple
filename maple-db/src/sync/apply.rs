@@ -124,7 +124,7 @@ impl Database {
         for children in [false, true] {
             for row in &batch.rows {
                 let child = matches!(row, SyncRow::AiDescription(_) | SyncRow::FaceDetection(_)
-                    | SyncRow::CollectionImage(_));
+                    | SyncRow::CollectionImage(_) | SyncRow::ImageHolding(_));
                 if child == children && self.apply_row(row, &mut ctx, &mut report)? {
                     applied.push(row);
                 }
@@ -219,6 +219,7 @@ impl Database {
                     ("ai_descriptions", "image_id"),
                     ("face_detections", "image_id"),
                     ("collection_images", "image_id"),
+                    ("image_holdings", "image_id"),
                 ] {
                     self.conn.execute(
                         &format!("UPDATE OR IGNORE {child} SET {fk} = ?1 WHERE {fk} = ?2"),
@@ -470,6 +471,16 @@ impl Database {
                         params![guid, id],
                     )?;
                 }
+                // A newer row without a raw hash keeps the one known here
+                // (`COALESCE` in `update_row`). That local value is now news
+                // to the sender, so it goes back under a fresh stamp, or the
+                // two devices would stay one column apart forever.
+                if let SyncRow::Image(img) = row
+                    && img.raw_hash.is_none()
+                    && self.has_raw_hash(id)?
+                {
+                    merged = true;
+                }
                 self.update_row(row, id)?;
                 report.updated += 1;
                 id
@@ -554,12 +565,14 @@ impl Database {
                          model = ?5, lens = ?6, focal_length = ?7, aperture = ?8,
                          iso = ?9, width = ?10, height = ?11,
                          raw_path = CASE WHEN locality = 'remote' THEN ?12 ELSE raw_path END,
+                         raw_hash = COALESCE(?16, raw_hash),
                          exif_extracted = 1, rev = ?13, rev_dev = ?14
                      WHERE id = ?15",
                     params![
                         r.hash.as_slice(), r.orientation, r.taken_at, r.make, r.model,
                         r.lens, r.focal_length, r.aperture, r.iso, r.width, r.height,
-                        r.origin_raw_path, r.stamp.rev, r.stamp.rev_dev, id
+                        r.origin_raw_path, r.stamp.rev, r.stamp.rev_dev, id,
+                        r.raw_hash.as_ref().map(|h| h.as_slice())
                     ],
                 )?;
             }
@@ -607,6 +620,15 @@ impl Database {
                     params![r.added_at, r.stamp.rev, r.stamp.rev_dev, id],
                 )?;
             }
+            SyncRow::ImageHolding(r) => {
+                // `device_id` is part of the row's natural key and never
+                // changes; only the state and its time move.
+                self.conn.execute(
+                    "UPDATE image_holdings SET state = ?1, changed_at = ?2, rev = ?3, rev_dev = ?4
+                     WHERE id = ?5",
+                    params![r.state.as_str(), r.changed_at, r.stamp.rev, r.stamp.rev_dev, id],
+                )?;
+            }
         }
         Ok(())
     }
@@ -629,6 +651,16 @@ impl Database {
                 Ok(self.conn.query_row(
                     "SELECT id FROM collection_images WHERE collection_id = ?1 AND image_id = ?2",
                     params![collection, image], |r| r.get(0),
+                ).optional()?)
+            }
+            // A holding is identified by its photo and device. Two guids for
+            // one pair arise when an alias merge folds two photos together;
+            // the survivor keeps whichever holding was already there.
+            SyncRow::ImageHolding(r) => {
+                let image = self.resolve(ctx, "images", &r.image_guid)?;
+                Ok(self.conn.query_row(
+                    "SELECT id FROM image_holdings WHERE image_id = ?1 AND device_id = ?2",
+                    params![image, r.device_id], |r| r.get(0),
                 ).optional()?)
             }
             _ => Ok(None),
@@ -671,14 +703,15 @@ impl Database {
                          (path, hash, file_size, added_at, status, filename, taken_at,
                           make, model, lens, focal_length, aperture, iso, width, height,
                           orientation, exif_extracted, guid, rev, rev_dev,
-                          locality, origin_device, raw_path)
+                          locality, origin_device, raw_path, raw_hash)
                      VALUES (?1, ?2, ?3, ?4, 'present', ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                             ?12, ?13, ?14, ?15, 1, ?16, ?17, ?18, 'remote', ?19, ?20)",
+                             ?12, ?13, ?14, ?15, 1, ?16, ?17, ?18, 'remote', ?19, ?20, ?21)",
                     params![
                         path, r.hash.as_slice(), r.file_size, now_secs(), name, r.taken_at,
                         r.make, r.model, r.lens, r.focal_length, r.aperture, r.iso,
                         r.width, r.height, r.orientation, r.guid, r.stamp.rev, r.stamp.rev_dev,
-                        ctx.origin_device, r.origin_raw_path
+                        ctx.origin_device, r.origin_raw_path,
+                        r.raw_hash.as_ref().map(|h| h.as_slice())
                     ],
                 )?;
             }
@@ -740,6 +773,18 @@ impl Database {
                          (collection_id, image_id, added_at, guid, rev, rev_dev)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![collection_id, image_id, r.added_at,
+                            r.guid, r.stamp.rev, r.stamp.rev_dev],
+                )?;
+            }
+            SyncRow::ImageHolding(r) => {
+                let Some(image_id) = self.resolve(ctx, "images", &r.image_guid)? else {
+                    return Ok(None);
+                };
+                self.conn.execute(
+                    "INSERT INTO image_holdings
+                         (image_id, device_id, state, changed_at, guid, rev, rev_dev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![image_id, r.device_id, r.state.as_str(), r.changed_at,
                             r.guid, r.stamp.rev, r.stamp.rev_dev],
                 )?;
             }
@@ -940,6 +985,14 @@ impl Database {
             |r| r.get(0),
         )?;
         Ok(n == 0)
+    }
+
+    fn has_raw_hash(&self, image_id: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT raw_hash IS NOT NULL FROM images WHERE id = ?1",
+            params![image_id],
+            |r| r.get(0),
+        )?)
     }
 
     fn parent_of(&self, table: &str, id: i64, column: &str) -> anyhow::Result<Option<i64>> {

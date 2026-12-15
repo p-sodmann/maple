@@ -27,6 +27,8 @@ Work in small changes that can be tested independently. Start with failure cases
 - [x] Add explicit worker ownership, cancellation and concurrency limits. Test repeated stalled device reads and shutdown while jobs are active.
 - [x] Separate inference from persistence in maple-embed. Check CPU and GPU feature builds independently. Review unused crate stubs and split database modules by responsibility as workflows move. Inference moved from `maple-db/src/models` to maple-embed, which alone depends on `ort`. Each crate passes `cargo check` with `cpu`, `gpu` and, for maple-embed, neither. The unused maple-cluster and maple-tournament stubs were removed. Listing, stack and description queries moved out of `maple-db/src/lib.rs` into their own modules.
 
+Follow-up work on sync availability and RAW hashes is in the [sync gaps plan](sync-gaps-plan.md).
+
 ## Recovery behavior
 
 Schema version 21 adds two local tables. The move journal tracks each image and both sides of each move. On open, Maple uses the actual paths when each file has one clear location. If a move stopped between pair members, reapplying the naming template can finish it. If both copies exist or neither path is available, the move stays pending and the scanner skips the affected paths. Review the files before resolving these cases manually.

@@ -22,8 +22,8 @@ use std::collections::HashSet;
 use rusqlite::{params, OptionalExtension, Row};
 
 use super::wire::{
-    AiDescriptionRow, CollectionImageRow, CollectionRow, Entity, FaceRow, GuidAlias, ImageRow,
-    PersonRow, StackRow, Stamp, SyncBatch, SyncRow, Tombstone,
+    AiDescriptionRow, CollectionImageRow, CollectionRow, Entity, FaceRow, GuidAlias, HoldingRow,
+    HoldingState, ImageRow, PersonRow, StackRow, Stamp, SyncBatch, SyncRow, Tombstone,
 };
 use crate::Database;
 
@@ -62,6 +62,7 @@ impl Database {
         rows.extend(self.collect_ai_descriptions(since, ceiling)?);
         rows.extend(self.collect_faces(since, ceiling)?);
         rows.extend(self.collect_collection_images(since, ceiling)?);
+        rows.extend(self.collect_holdings(since, ceiling)?);
         self.backfill_parents(&mut rows)?;
 
         Ok(SyncBatch {
@@ -112,6 +113,7 @@ impl Database {
             };
             match &rows[index] {
                 SyncRow::AiDescription(r) => include(Entity::Image, &r.image_guid)?,
+                SyncRow::ImageHolding(r) => include(Entity::Image, &r.image_guid)?,
                 SyncRow::FaceDetection(r) => {
                     include(Entity::Image, &r.image_guid)?;
                     if let Some(person) = &r.person_guid {
@@ -157,7 +159,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT i.guid, i.rev, i.rev_dev, i.hash, i.orientation, i.taken_at,
                     i.make, i.model, i.lens, i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, s.guid, i.path, i.file_size, i.raw_path
+                    i.width, i.height, s.guid, i.path, i.file_size, i.raw_path, i.raw_hash
              FROM images i
              LEFT JOIN stacks s ON s.id = i.stack_id
              WHERE i.guid = ?1",
@@ -227,7 +229,7 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT i.guid, i.rev, i.rev_dev, i.hash, i.orientation, i.taken_at,
                     i.make, i.model, i.lens, i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, s.guid, i.path, i.file_size, i.raw_path
+                    i.width, i.height, s.guid, i.path, i.file_size, i.raw_path, i.raw_hash
              FROM images i
              LEFT JOIN stacks s ON s.id = i.stack_id
              WHERE i.rev > ?1 AND i.rev <= ?2
@@ -354,6 +356,37 @@ impl Database {
         Ok(rows)
     }
 
+    fn collect_holdings(&self, since: i64, ceiling: i64) -> anyhow::Result<Vec<SyncRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT h.guid, h.rev, h.rev_dev, i.guid, h.device_id, h.state, h.changed_at
+             FROM image_holdings h
+             JOIN images i ON i.id = h.image_id
+             WHERE h.rev > ?1 AND h.rev <= ?2
+             ORDER BY h.rev",
+        )?;
+        let rows = stmt
+            .query_map(params![since, ceiling], |r| {
+                let state: String = r.get(5)?;
+                let state = HoldingState::parse(&state).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        format!("unknown holding state {state:?}").into(),
+                    )
+                })?;
+                Ok(SyncRow::ImageHolding(HoldingRow {
+                    guid: r.get(0)?,
+                    stamp: Stamp::new(r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
+                    image_guid: r.get(3)?,
+                    device_id: r.get(4)?,
+                    state,
+                    changed_at: r.get(6)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     fn collect_tombstones(&self, since: i64, ceiling: i64) -> anyhow::Result<Vec<Tombstone>> {
         let mut stmt = self.conn.prepare(
             "SELECT guid, entity, rev, rev_dev FROM sync_tombstones
@@ -406,6 +439,7 @@ fn image_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
         origin_path: r.get(15)?,
         file_size: r.get(16)?,
         origin_raw_path: r.get(17)?,
+        raw_hash: r.get(18)?,
     }))
 }
 
@@ -448,6 +482,7 @@ pub(crate) const SOURCES: &[&str] = &[
     "collections",
     "collection_images",
     "stacks",
+    "image_holdings",
     "sync_tombstones",
     "sync_guid_aliases",
 ];

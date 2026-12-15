@@ -396,6 +396,12 @@ export component AppWindow inherits Window {
     // (`remote-count` > 0), so a device with no peers never sees it.
     in-out property <bool>     local-only-on: false;
     in property <int>          remote-count: 0;
+    // "Lost" — relayed photos whose every holder reported the file missing.
+    // Shown only when there are some; with the filter on, the header offers
+    // to remove them (two clicks, since the delete replicates).
+    in property <int>          lost-count: 0;
+    in-out property <bool>     lost-only-on: false;
+    in-out property <bool>     confirming-remove-lost: false;
     in property <length>       library-cell-size: 160px;
     // Non-empty when the library grid is filtered to one person's photos
     // (set from the People page); shows "Photos of {name}" + a clear button
@@ -506,6 +512,8 @@ export component AppWindow inherits Window {
     callback toggle-faces;
     callback toggle-date-view;
     callback toggle-local-only;
+    callback toggle-lost-only;
+    callback remove-lost-photos;
     callback library-export-collection;
     callback export-queue-clicked;
     callback detect-faces-clicked;
@@ -1013,6 +1021,29 @@ export component AppWindow inherits Window {
                                 label: "Hide Remote  " + root.remote-count;
                                 checked: root.local-only-on;
                                 toggled => { root.toggle-local-only(); }
+                            }
+
+                            if root.lost-count > 0 || root.lost-only-on: TopBarToggle {
+                                label: "Lost  " + root.lost-count;
+                                checked: root.lost-only-on;
+                                toggled => {
+                                    root.confirming-remove-lost = false;
+                                    root.toggle-lost-only();
+                                }
+                            }
+
+                            if root.lost-only-on && root.lost-count > 0: TopBarButton {
+                                label: root.confirming-remove-lost
+                                    ? "Remove " + root.lost-count + " from every device?"
+                                    : "Remove lost photos…";
+                                clicked => {
+                                    if root.confirming-remove-lost {
+                                        root.confirming-remove-lost = false;
+                                        root.remove-lost-photos();
+                                    } else {
+                                        root.confirming-remove-lost = true;
+                                    }
+                                }
                             }
 
                             if root.export-queue-label != "": TopBarButton {

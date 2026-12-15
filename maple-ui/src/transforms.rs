@@ -396,6 +396,7 @@ mod tests {
             search_hit: None,
             locality: maple_db::Locality::Local,
             origin_device: None,
+            lost: false,
         }
     }
 

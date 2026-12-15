@@ -8,9 +8,11 @@
 
 mod descriptions;
 mod embedding;
+mod holdings;
 mod import_retry;
 mod listing;
 mod move_journal;
+mod raw_hashes;
 mod repair;
 #[cfg(test)]
 mod listing_bench;
@@ -50,6 +52,8 @@ pub use metadata::{extract_all_exif_tags, extract_metadata, spawn_metadata_fille
 pub use query::{SearchOrder, SearchQuery};
 pub use repair::{RepairReport, SplitCompanion, StagedRow};
 pub use scanner::{with_library_paths, LibraryChanged, LibraryScanner};
+pub use holdings::{HoldingsReport, RemoteCounts};
+pub use raw_hashes::spawn_raw_hasher;
 pub use schema::SYNCED_TABLES;
 pub use sync::{ApplyReport, MissingOriginal, SyncBatch, SyncRow, Tombstone};
 pub use sync_identity::SyncIdentity;
@@ -232,6 +236,9 @@ pub struct LibraryImage {
     /// Device id this row arrived from, for a `Remote` row. `None` for
     /// anything this installation imported itself.
     pub origin_device: Option<String>,
+    /// A relayed photo whose every known holder has reported its file
+    /// missing, so no device can supply it (`image_holdings`, V22).
+    pub lost: bool,
 }
 
 // ── Database ─────────────────────────────────────────────────────
@@ -249,6 +256,7 @@ fn cascade_children(parent: &str) -> &'static [(&'static str, &'static str)] {
             ("ai_descriptions", "image_id"),
             ("face_detections", "image_id"),
             ("collection_images", "image_id"),
+            ("image_holdings", "image_id"),
         ],
         "collections" => &[("collection_images", "collection_id")],
         _ => &[],
@@ -922,20 +930,10 @@ impl Database {
 
     /// Fetch a single image record by id.
     pub fn image_by_id(&self, id: i64) -> anyhow::Result<Option<LibraryImage>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.path, i.added_at, i.status,
-                    i.filename, i.taken_at, i.make, i.model, i.lens,
-                    i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, i.orientation, i.raw_path, i.hash,
-                    i.stack_id,
-                    CASE WHEN i.stack_id IS NOT NULL THEN
-                        (SELECT COUNT(*) FROM images sc
-                         WHERE sc.stack_id = i.stack_id AND sc.status = 'present')
-                    ELSE NULL END AS stack_size,
-                    i.locality, i.origin_device
-             FROM images i
-             WHERE i.id = ?1",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM images i WHERE i.id = ?1",
+            crate::listing::IMAGE_COLUMNS
+        ))?;
         let mut rows = stmt.query_map(params![id], row_to_library_image)?;
         Ok(rows.next().transpose()?)
     }
@@ -1003,6 +1001,7 @@ pub(crate) fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<
     let stack_size: Option<i64> = row.get(18)?;
     let locality: String = row.get(19)?;
     let origin_device: Option<String> = row.get(20)?;
+    let lost: bool = row.get(21)?;
     Ok(LibraryImage {
         id: row.get(0)?,
         path: path_from_db(row.get::<_, String>(1)?),
@@ -1016,6 +1015,7 @@ pub(crate) fn row_to_library_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<
         search_hit: None,
         locality: Locality::from_str(&locality),
         origin_device,
+        lost,
     })
 }
 
@@ -1797,7 +1797,7 @@ mod tests {
 
         let (from_where, mut params) = all_from_where(
             Entry::Index,
-            &Filters { collection_id, person_id, local_only: false },
+            &Filters { collection_id, person_id, local_only: false, lost_only: false },
         );
         let order_by = crate::query::order_by_sql(order);
         let sql = format!(

@@ -99,6 +99,7 @@ impl Database {
             collection_id: Some(collection_id),
             person_id: None,
             local_only,
+            lost_only: false,
         };
         let (extra, params) = filter_clauses(&filters);
         let order_by = crate::query::order_by_sql(order);
@@ -386,7 +387,19 @@ pub(crate) const IMAGE_COLUMNS: &str = "i.id, i.path, i.added_at, i.status,
                 (SELECT COUNT(*) FROM images m
                  WHERE m.stack_id = i.stack_id AND m.status = 'present')
             ELSE NULL END,
-            i.locality, i.origin_device";
+            i.locality, i.origin_device,
+            (i.locality = 'remote'
+             AND EXISTS (SELECT 1 FROM image_holdings h WHERE h.image_id = i.id)
+             AND NOT EXISTS (SELECT 1 FROM image_holdings h
+                             WHERE h.image_id = i.id AND h.state = 'present'))";
+
+/// A relayed photo whose every known holder reports its file missing.
+/// Mirrors the last column of [`IMAGE_COLUMNS`] and is the negation of
+/// `sync::originals::FILLABLE` for remote rows.
+pub(crate) const LOST_PREDICATE: &str = "(i.locality = 'remote'
+             AND EXISTS (SELECT 1 FROM image_holdings h WHERE h.image_id = i.id)
+             AND NOT EXISTS (SELECT 1 FROM image_holdings h
+                             WHERE h.image_id = i.id AND h.state = 'present'))";
 
 /// `AND` clauses (and their bound ids) for the optional collection/person
 /// filters, shared by the plain and text listings.
@@ -399,6 +412,10 @@ fn filter_clauses(f: &Filters) -> (String, Vec<rusqlite::types::Value>) {
         // Unparameterised because it is not user input: `locality` has two
         // values and this is one of them.
         sql.push_str(" AND i.locality = 'local'");
+    }
+    if f.lost_only {
+        sql.push_str(" AND ");
+        sql.push_str(LOST_PREDICATE);
     }
     if let Some(cid) = f.collection_id {
         sql.push_str(" AND i.id IN (SELECT image_id FROM collection_images WHERE collection_id = ?)");

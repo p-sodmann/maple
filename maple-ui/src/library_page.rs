@@ -79,7 +79,8 @@ pub fn wire_grid(window: &AppWindow, ctx: &AppCtx) {
             // stops being drawn, the filter is a no-op with nothing to hide,
             // and if a later sync pass brings remote rows back the button
             // returns still checked — which is what the user last asked for.
-            win.set_remote_count(remote as i32);
+            win.set_remote_count(remote.remote as i32);
+            win.set_lost_count(remote.lost as i32);
         }
     });
 

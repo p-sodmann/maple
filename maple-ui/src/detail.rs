@@ -750,6 +750,10 @@ fn show_record(window: &DetailWindow, nav: &NavState) {
 /// (every row carries a content hash), and a failed open with a real path in
 /// the message is easier to diagnose than a silent blank.
 fn full_image_source(rec: &LibraryImage) -> image_loader::Source {
+    if rec.lost {
+        let held_on = crate::remote::blobs().peer_name(rec.origin_device.as_deref());
+        return image_loader::Source::Lost { held_on };
+    }
     match (rec.locality.is_remote(), rec.hash) {
         (true, Some(hash)) => {
             let blobs = crate::remote::blobs();
@@ -844,6 +848,7 @@ mod tests {
             search_hit: None,
             locality,
             origin_device: None,
+            lost: false,
         }
     }
 
