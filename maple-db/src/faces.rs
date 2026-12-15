@@ -218,10 +218,7 @@ impl Database {
 
     /// Delete a face detection and its person assignment.
     pub fn delete_face_detection(&self, face_id: i64) -> anyhow::Result<()> {
-        self.tombstone("face_detections", &[face_id])?;
-        self.conn
-            .execute("DELETE FROM face_detections WHERE id = ?1", params![face_id])?;
-        Ok(())
+        self.delete_synced("face_detections", &[face_id])
     }
 
     /// Delete **all** face data: every detection and every named person.
@@ -235,20 +232,12 @@ impl Database {
     ///
     /// Returns `(faces_deleted, persons_deleted)`.
     pub fn clear_all_face_data(&self) -> anyhow::Result<(usize, usize)> {
-        // Tombstone everything first: this is a deliberate user action, so it
-        // must propagate rather than being silently undone by the next sync
-        // refilling the tables from a peer.
-        for table in ["face_detections", "persons"] {
-            let ids: Vec<i64> = self
-                .conn
-                .prepare(&format!("SELECT id FROM {table}"))?
-                .query_map([], |r| r.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            self.tombstone(table, &ids)?;
-        }
-        let faces = self.conn.execute("DELETE FROM face_detections", [])?;
-        let persons = self.conn.execute("DELETE FROM persons", [])?;
+        let face_stamp = self.stamp()?;
+        let person_stamp = self.stamp()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let faces = Self::clear_synced_table(&tx, "face_detections", face_stamp)?;
+        let persons = Self::clear_synced_table(&tx, "persons", person_stamp)?;
+        tx.commit()?;
         Ok((faces, persons))
     }
 
@@ -270,14 +259,17 @@ impl Database {
         // so those rows need their own stamps — otherwise a peer would keep
         // showing the deleted name against them.
         let (rev, rev_dev) = self.stamp()?;
-        self.conn.execute(
+        let stamp = self.stamp()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "UPDATE face_detections
              SET person_id = NULL, rev = ?1, rev_dev = ?2
              WHERE person_id = ?3",
             params![rev, rev_dev, id],
         )?;
-        self.tombstone("persons", &[id])?;
-        self.conn.execute("DELETE FROM persons WHERE id = ?1", params![id])?;
+        Self::tombstone(&tx, "persons", &[id], stamp)?;
+        tx.execute("DELETE FROM persons WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -316,32 +308,17 @@ impl Database {
         let rows = stmt
             .query_map(params![image_id], |row| {
                 let blob: Vec<u8> = row.get(6)?;
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, f32>(2)?,
-                    row.get::<_, f32>(3)?,
-                    row.get::<_, f32>(4)?,
-                    row.get::<_, f32>(5)?,
-                    blob,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, f32>(8)?,
-                    row.get::<_, bool>(9)?,
-                ))
-            })?
-            .filter_map(|r| r.ok())
-            .map(|(id, image_id, x1, y1, x2, y2, blob, person_id, confidence, skipped)| {
-                FaceDetection {
-                    id,
-                    image_id,
-                    bbox: [x1, y1, x2, y2],
+                Ok(FaceDetection {
+                    id: row.get(0)?,
+                    image_id: row.get(1)?,
+                    bbox: [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?],
                     embedding: blob_to_embedding(&blob),
-                    person_id,
-                    confidence,
-                    skipped,
-                }
-            })
-            .collect();
+                    person_id: row.get(7)?,
+                    confidence: row.get(8)?,
+                    skipped: row.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -367,8 +344,7 @@ impl Database {
                     crate::path_from_db(row.get::<_, String>(1)?),
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -386,12 +362,10 @@ impl Database {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    blob,
+                    blob_to_embedding(&blob),
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .map(|(pid, name, blob)| (pid, name, blob_to_embedding(&blob)))
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -410,8 +384,7 @@ impl Database {
                     name: row.get(1)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -431,8 +404,7 @@ impl Database {
         )?;
         let rows = stmt
             .query_map([], |row| row.get::<_, i64>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -454,8 +426,7 @@ impl Database {
         )?;
         let rows = stmt
             .query_map([], |row| row.get::<_, i64>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -499,8 +470,7 @@ impl Database {
             .query_map(rusqlite::params_from_iter(params), |row| {
                 row.get::<_, i64>(0)
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -524,14 +494,24 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id, embedding FROM face_detections WHERE person_id = ?1",
         )?;
-        let faces: Vec<(i64, Vec<f32>)> = stmt
-            .query_map(params![person_id], |row| {
-                let blob: Vec<u8> = row.get(1)?;
-                Ok((row.get::<_, i64>(0)?, blob))
-            })?
-            .filter_map(|r| r.ok())
-            .map(|(id, blob)| (id, blob_to_embedding(&blob)))
-            .collect();
+        let mut rows = stmt.query(params![person_id])?;
+        let mut faces: Vec<(i64, Vec<f32>)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let blob: Vec<u8> = row.get(1)?;
+            // chunks_exact and the centroid's zip would silently discard a
+            // partial float or extra dimensions. Keep both old fields intact.
+            anyhow::ensure!(
+                !blob.is_empty() && blob.len() % 4 == 0,
+                "invalid embedding length for face {id}"
+            );
+            let embedding = blob_to_embedding(&blob);
+            anyhow::ensure!(
+                faces.first().is_none_or(|(_, first)| first.len() == embedding.len()),
+                "inconsistent embedding dimensions for person {person_id}"
+            );
+            faces.push((id, embedding));
+        }
 
         let (centroid, best_id) = crate::embedding::centroid_and_nearest(&faces);
         let centroid_blob = centroid.as_deref().map(embedding_to_blob);
@@ -564,29 +544,22 @@ impl Database {
         )?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<f32>>(3)?,
-                    row.get::<_, Option<f32>>(4)?,
-                    row.get::<_, Option<f32>>(5)?,
-                    row.get::<_, Option<f32>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                ))
+                let x1 = row.get::<_, Option<f32>>(3)?;
+                let y1 = row.get::<_, Option<f32>>(4)?;
+                let x2 = row.get::<_, Option<f32>>(5)?;
+                let y2 = row.get::<_, Option<f32>>(6)?;
+                Ok(PersonWithRep {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    image_path: row.get::<_, Option<String>>(2)?.map(crate::path_from_db),
+                    bbox: match (x1, y1, x2, y2) {
+                        (Some(a), Some(b), Some(c), Some(d)) => Some([a, b, c, d]),
+                        _ => None,
+                    },
+                    face_id: row.get(7)?,
+                })
             })?
-            .filter_map(|r| r.ok())
-            .map(|(id, name, path, x1, y1, x2, y2, face_id)| PersonWithRep {
-                id,
-                name,
-                image_path: path.map(crate::path_from_db),
-                bbox: match (x1, y1, x2, y2) {
-                    (Some(a), Some(b), Some(c), Some(d)) => Some([a, b, c, d]),
-                    _ => None,
-                },
-                face_id,
-            })
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -652,11 +625,57 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_detection_fails_the_queue_and_embedding_queries() {
+        let (_dir, db) = tmp_db();
+        let image = insert_image(&db, "a.jpg");
+        let face = db.insert_face_detection(image, [0.1, 0.1, 0.9, 0.9], &[1.0], 0.9).unwrap();
+        db.conn.execute("UPDATE face_detections SET embedding = 'bad' WHERE id = ?1", [face]).unwrap();
+        assert_eq!(db.images_with_untagged_faces().unwrap(), vec![image]);
+        assert!(db.faces_for_image(image).is_err());
+        let person = db.upsert_person("Ada").unwrap();
+        db.assign_face_to_person(face, Some(person)).unwrap();
+        assert!(db.all_assigned_face_embeddings().is_err());
+    }
+
+    #[test]
+    fn unreadable_person_fails_the_whole_listing_until_repaired() {
+        let (_dir, db) = tmp_db();
+        db.upsert_person("Ada").unwrap();
+        let id = db.upsert_person("Ben").unwrap();
+        db.conn.execute("UPDATE persons SET name = x'ff' WHERE id = ?1", [id]).unwrap();
+        assert!(db.all_persons_with_representatives().is_err());
+
+        db.rename_person(id, "Ben").unwrap();
+        assert_eq!(db.all_persons_with_representatives().unwrap().len(), 2);
+    }
+
+    #[test]
     fn rename_person_updates_name() {
         let (_dir, db) = tmp_db();
         let pid = db.upsert_person("Alice").unwrap();
         db.rename_person(pid, "Alicia").unwrap();
         assert_eq!(db.person_name(pid).unwrap(), Some("Alicia".to_string()));
+    }
+
+    #[test]
+    fn rejected_person_delete_restores_faces_and_assignments() {
+        let (_dir, db) = tmp_db();
+        let pid = db.upsert_person("Bob").unwrap();
+        let img = insert_image(&db, "a.jpg");
+        let face = db.insert_face_detection(img, [0.0, 0.0, 1.0, 1.0], &[1.0, 0.0], 0.9).unwrap();
+        db.assign_face_to_person(face, Some(pid)).unwrap();
+        db.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_person BEFORE DELETE ON persons
+             BEGIN SELECT RAISE(ABORT, 'keep person'); END;",
+        ).unwrap();
+        assert!(db.delete_person(pid).is_err());
+        assert_eq!(db.faces_for_image(img).unwrap()[0].person_id, Some(pid));
+        assert!(db.clear_all_face_data().is_err());
+        assert_eq!(db.faces_for_image(img).unwrap()[0].person_id, Some(pid));
+        let count: i64 = db.conn.query_row(
+            "SELECT COUNT(*) FROM sync_tombstones", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -706,6 +725,43 @@ mod tests {
         let reps = db.all_persons_with_representatives().unwrap();
         let rep = reps.iter().find(|p| p.id == pid).unwrap();
         assert_eq!(rep.face_id, Some(f3));
+    }
+
+    #[test]
+    fn unreadable_face_preserves_the_previous_representative_and_centroid() {
+        let (_dir, db) = tmp_db();
+        let person = db.upsert_person("Ada").unwrap();
+        let image = insert_image(&db, "a.jpg");
+        let add = |embedding: &[f32]| {
+            let face = db.insert_face_detection(image, [0.1, 0.1, 0.9, 0.9], embedding, 0.9).unwrap();
+            db.assign_face_to_person(face, Some(person)).unwrap();
+            face
+        };
+        let original = add(&[1.0, 0.0]);
+        db.update_person_representative(person).unwrap();
+        add(&[0.0, 1.0]);
+        let stored = || {
+            db.conn.query_row(
+                "SELECT representative_face_id, centroid_embedding FROM persons WHERE id = ?1",
+                [person],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            ).unwrap()
+        };
+        let before = stored();
+        for bad in ["'unreadable'", "x'010203'", "x'0000803f'"] {
+            db.conn.execute(
+                &format!("UPDATE face_detections SET embedding = {bad} WHERE id = ?1"),
+                [original],
+            ).unwrap();
+            assert!(db.update_person_representative(person).is_err());
+            assert_eq!(stored(), before);
+        }
+        db.conn.execute(
+            "UPDATE face_detections SET embedding = ?1 WHERE id = ?2",
+            params![embedding_to_blob(&[1.0, 0.0]), original],
+        ).unwrap();
+        db.update_person_representative(person).unwrap();
+        assert_ne!(stored().1, before.1);
     }
 
     #[test]

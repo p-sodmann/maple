@@ -20,7 +20,7 @@
 //! from the source image (resized to 112 × 112) before being passed to the
 //! embedder.
 //!
-//! [`OnnxFaceDetector`]: super::detection::OnnxFaceDetector
+//! [`OnnxFaceDetector`]: crate::detection::OnnxFaceDetector
 
 use std::path::{Path, PathBuf};
 
@@ -30,8 +30,8 @@ use maple_import::decode_image;
 use ndarray::{Array2, Array4, Axis};
 use tracing::{debug, info, warn};
 
-use super::{detection::DetectionModel, device::ModelDevice, embedding::EmbeddingModel, session::OnnxSession};
-use crate::face_detector::DetectedFace;
+use crate::{detection::DetectionModel, device::ModelDevice, embedding::EmbeddingModel, session::OnnxSession};
+use crate::DetectedFace;
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 

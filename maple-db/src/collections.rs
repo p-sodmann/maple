@@ -3,7 +3,7 @@
 //! Each collection has a unique name and a hex colour string.  Images are
 //! linked via the `collection_images` join table (many-to-many).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -86,14 +86,9 @@ impl Database {
 
     /// Delete a collection.  Memberships are removed via `ON DELETE CASCADE`.
     ///
-    /// Only the collection itself is tombstoned: a peer applying that
-    /// tombstone deletes its own copy, and its own cascade takes that side's
-    /// membership rows with it.
+    /// Record the parent and cascaded memberships in the same transaction.
     pub fn delete_collection(&self, id: i64) -> anyhow::Result<()> {
-        self.tombstone("collections", &[id])?;
-        self.conn
-            .execute("DELETE FROM collections WHERE id = ?1", params![id])?;
-        Ok(())
+        self.delete_synced("collections", &[id])
     }
 
     /// Add an image to a collection.  No-op if already a member.
@@ -102,16 +97,43 @@ impl Database {
         collection_id: i64,
         image_id: i64,
     ) -> anyhow::Result<()> {
+        if self.insert_membership(collection_id, image_id)? {
+            self.refresh_collection_covers([collection_id]);
+        }
+        Ok(())
+    }
+
+    /// Apply (collection, image) pairs in selection order, refreshing each
+    /// affected cover once. A deleted tag must not discard the other tags.
+    /// Returns failed pairs so a grid can leave their checkboxes unchanged.
+    pub fn add_images_to_collections(&self, pairs: &[(i64, i64)]) -> HashSet<(i64, i64)> {
+        let mut touched = BTreeSet::new();
+        let mut failed = HashSet::new();
+        for &(collection_id, image_id) in pairs {
+            match self.insert_membership(collection_id, image_id) {
+                Ok(true) => { touched.insert(collection_id); }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!("adding image {image_id} to collection {collection_id}: {err}");
+                    failed.insert((collection_id, image_id));
+                }
+            }
+        }
+        self.refresh_collection_covers(touched);
+        failed
+    }
+
+    fn insert_membership(&self, collection_id: i64, image_id: i64) -> anyhow::Result<bool> {
         let now = now_secs();
         let (rev, rev_dev) = self.stamp()?;
         let guid = self.new_guid()?;
-        self.conn.execute(
+        let added = self.conn.execute(
             "INSERT OR IGNORE INTO collection_images
                  (collection_id, image_id, added_at, guid, rev, rev_dev)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![collection_id, image_id, now, guid, rev, rev_dev],
         )?;
-        Ok(())
+        Ok(added != 0)
     }
 
     /// Remove an image from a collection.
@@ -130,12 +152,20 @@ impl Database {
             .optional()?;
         let Some(id) = id else { return Ok(()) };
 
-        self.tombstone("collection_images", &[id])?;
-        self.conn.execute(
-            "DELETE FROM collection_images WHERE id = ?1",
-            params![id],
-        )?;
+        self.delete_synced("collection_images", &[id])?;
+        self.refresh_collection_covers([collection_id]);
         Ok(())
+    }
+
+    /// Both local writers and sync call this after the membership commits.
+    /// Each ID should occur once. A derived cache failure must not make
+    /// callers repeat a successful mutation.
+    pub fn refresh_collection_covers(&self, ids: impl IntoIterator<Item = i64>) {
+        for id in ids {
+            if let Err(err) = self.update_collection_representative(id) {
+                tracing::warn!("refreshing collection {id} cover: {err}");
+            }
+        }
     }
 
     // ── Read ─────────────────────────────────────────────────────
@@ -161,8 +191,7 @@ impl Database {
                     parent_id: row.get(5)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -189,6 +218,16 @@ impl Database {
         Ok(rows.next().transpose()?)
     }
 
+    /// Selection state needs the entire membership set, independently of
+    /// the library grid's current page size, filters and stack grouping.
+    pub fn collection_member_ids(&self, collection_id: i64) -> anyhow::Result<HashSet<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT image_id FROM collection_images WHERE collection_id = ?1",
+        )?;
+        let ids = stmt.query_map([collection_id], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Return all collections that `image_id` belongs to.
     pub fn collections_for_image(&self, image_id: i64) -> anyhow::Result<Vec<Collection>> {
         let mut stmt = self.conn.prepare(
@@ -212,8 +251,7 @@ impl Database {
                     parent_id: row.get(5)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -246,8 +284,8 @@ impl Database {
                 row.get::<_, Vec<u8>>(2)?,
             ))
         })?;
-        for row in rows.filter_map(|r| r.ok()) {
-            let (algorithm, image_id, blob) = row;
+        for row in rows {
+            let (algorithm, image_id, blob) = row?;
             by_algorithm
                 .entry(algorithm)
                 .or_default()
@@ -269,7 +307,7 @@ impl Database {
                      ORDER BY added_at DESC, id DESC LIMIT 1",
                     params![collection_id],
                     |r| r.get(0),
-                ).ok();
+                ).optional()?;
                 (None, fallback)
             }
         };
@@ -298,27 +336,17 @@ impl Database {
         )?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
+                Ok(CollectionWithRep {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    parent_id: row.get(3)?,
+                    image_count: row.get::<_, i64>(4)? as u64,
+                    image_id: row.get(5)?,
+                    image_path: row.get::<_, Option<String>>(6)?.map(crate::path_from_db),
+                })
             })?
-            .filter_map(|r| r.ok())
-            .map(|(id, name, color, parent_id, cnt, image_id, path)| CollectionWithRep {
-                id,
-                name,
-                color,
-                image_count: cnt as u64,
-                parent_id,
-                image_id,
-                image_path: path.map(crate::path_from_db),
-            })
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 }
@@ -354,6 +382,36 @@ mod tests {
             .find(|img| img.path == path)
             .unwrap()
             .id
+    }
+
+    #[test]
+    fn membership_includes_images_beyond_the_first_library_page() {
+        let (_dir, db) = tmp_db();
+        let id = db.create_collection("Trip", "#fff", None).unwrap();
+        let mut pairs = Vec::new();
+        for n in 0..501 {
+            let path = PathBuf::from(format!("/photos/{n}.jpg"));
+            db.insert_image(&path, &[1; 32], 32).unwrap();
+            pairs.push((id, db.image_id_for_path(&path).unwrap().unwrap()));
+        }
+        assert!(db.add_images_to_collections(&pairs).is_empty());
+        let members = db.collection_member_ids(id).unwrap();
+        assert_eq!(members.len(), pairs.len());
+        assert!(pairs.iter().all(|(_, image)| members.contains(image)));
+    }
+
+    #[test]
+    fn unreadable_collection_cannot_disappear_from_a_successful_listing() {
+        let (_dir, db) = tmp_db();
+        let image = insert_image(&db, "a.jpg");
+        let id = db.create_collection("Trip", "#fff", None).unwrap();
+        db.add_image_to_collection(id, image).unwrap();
+        db.conn.execute("UPDATE collections SET color = x'ff' WHERE id = ?1", [id]).unwrap();
+        assert!(db.all_collections().is_err());
+        assert!(db.collections_for_image(image).is_err());
+        assert!(db.all_collections_with_representatives().is_err());
+        db.set_collection_color(id, "#ffffff").unwrap();
+        assert_eq!(db.all_collections_with_representatives().unwrap().len(), 1);
     }
 
     #[test]
@@ -410,6 +468,33 @@ mod tests {
     }
 
     #[test]
+    fn rejected_deletes_roll_back_membership_and_parent_tombstones() {
+        let (_dir, db) = tmp_db();
+        let image = insert_image(&db, "keep.jpg");
+        let collection = db.create_collection("Keep", "#fff", None).unwrap();
+        db.add_image_to_collection(collection, image).unwrap();
+        // This fires both on direct removal and on the parent's cascade.
+        db.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_removal BEFORE DELETE ON collection_images
+             BEGIN SELECT RAISE(ABORT, 'keep membership'); END;",
+        ).unwrap();
+
+        for delete_parent in [true, false] {
+            let result = if delete_parent {
+                db.delete_collection(collection)
+            } else {
+                db.remove_image_from_collection(collection, image)
+            };
+            assert!(result.unwrap_err().to_string().contains("keep membership"));
+            assert_eq!(db.collections_for_image(image).unwrap().len(), 1);
+            let count: i64 = db.conn.query_row(
+                "SELECT COUNT(*) FROM sync_tombstones", [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
     fn delete_collection_cascades() {
         let (_dir, db) = tmp_db();
         let cid = db.create_collection("Gone", "#3584e4", None).unwrap();
@@ -446,6 +531,39 @@ mod tests {
     }
 
     #[test]
+    fn batch_updates_each_changed_cover_once_and_keeps_valid_siblings() {
+        let (_dir, db) = tmp_db();
+        let trip = db.create_collection("Trip", "#fff", None).unwrap();
+        let home = db.create_collection("Home", "#fff", None).unwrap();
+        let a = insert_image(&db, "a.jpg");
+        let b = insert_image(&db, "b.jpg");
+        db.conn.execute_batch(
+            "CREATE TEMP TABLE refreshed (id INTEGER);
+             CREATE TEMP TRIGGER count_refresh AFTER UPDATE OF representative_image_id ON collections
+             BEGIN INSERT INTO refreshed VALUES (NEW.id); END;",
+        ).unwrap();
+        let refreshes = || db.conn.query_row(
+            "SELECT count(*) FROM refreshed", [], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        let failed = db.add_images_to_collections(&[
+            (trip, a), (9999, b), (home, a), (trip, b), (trip, a),
+        ]);
+        assert_eq!(failed, HashSet::from([(9999, b)]));
+        assert_eq!(refreshes(), 2);
+        let covers = db.all_collections_with_representatives().unwrap();
+        assert_eq!(covers[0].image_id, Some(a));
+        assert_eq!(covers[1].image_id, Some(b));
+        db.add_image_to_collection(trip, b).unwrap();
+        db.remove_image_from_collection(home, b).unwrap();
+        assert_eq!(refreshes(), 2, "unchanged memberships are no-ops");
+        db.remove_image_from_collection(trip, b).unwrap();
+        assert_eq!(db.all_collections_with_representatives().unwrap()[1].image_id, Some(a));
+        db.remove_image_from_collection(trip, a).unwrap();
+        assert_eq!(db.all_collections_with_representatives().unwrap()[1].image_id, None);
+        assert_eq!(refreshes(), 4);
+    }
+
+    #[test]
     fn representative_falls_back_to_most_recent_without_embeddings() {
         let (_dir, db) = tmp_db();
         let cid = db.create_collection("NoEmbeds", "#3584e4", None).unwrap();
@@ -453,8 +571,6 @@ mod tests {
         let b = insert_image(&db, "b.jpg");
         db.add_image_to_collection(cid, a).unwrap();
         db.add_image_to_collection(cid, b).unwrap();
-
-        db.update_collection_representative(cid).unwrap();
 
         let reps = db.all_collections_with_representatives().unwrap();
         let rep = reps.iter().find(|r| r.id == cid).unwrap();

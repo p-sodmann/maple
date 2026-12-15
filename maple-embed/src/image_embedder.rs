@@ -19,7 +19,7 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array3;
 
-use super::{
+use crate::{
     device::ModelDevice,
     preprocessor::{Preprocessor, PreprocessStep},
     session::OnnxSession,

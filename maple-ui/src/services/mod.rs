@@ -5,9 +5,7 @@
 pub mod collections;
 pub mod faces;
 pub mod images;
-pub mod import;
 pub mod people;
-pub mod restructure;
 pub mod settings;
 
 #[cfg(test)]
@@ -63,9 +61,15 @@ mod poison_tests {
         // forever after one unrelated worker panic. These rows exist — a
         // poison-swallowing read would return nothing and look identical to
         // an empty library.
-        assert_eq!(super::images::search_library(&db, &SearchQuery::default()).len(), 1);
-        assert_eq!(super::collections::load_entries(&db).len(), 1);
-        assert_eq!(super::collections::load_all_collections(&db).len(), 1);
+        let (rows, counts) = super::images::search_library(&db, &SearchQuery::default(), true).unwrap();
+        assert_eq!(rows.len(), 1);
+        let counts = counts.unwrap();
+        assert_eq!(counts.total, Some(1));
+        assert_eq!(counts.remote.unwrap(), 0);
+        let (_, next_counts) = super::images::search_library(&db, &SearchQuery::default(), false).unwrap();
+        assert!(next_counts.is_none());
+        assert_eq!(super::collections::load_entries(&db).unwrap().entries.len(), 1);
+        assert_eq!(super::collections::load_all_collections(&db).unwrap().len(), 1);
     }
 
     #[test]
@@ -79,13 +83,13 @@ mod poison_tests {
 
         // Read it back through a second, independent lock acquisition — this
         // is what proves the write reached SQLite rather than being dropped.
-        let entries = super::collections::load_entries(&db);
+        let entries = super::collections::load_entries(&db).unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name.as_str(), "Trip");
 
         let id = entries[0].id as i64;
         assert!(super::collections::rename_collection(&db, id, "Trip 2024"));
-        assert_eq!(super::collections::load_entries(&db)[0].name.as_str(), "Trip 2024");
+        assert_eq!(super::collections::load_entries(&db).unwrap().entries[0].name.as_str(), "Trip 2024");
 
         // An Option-returning write path (Settings debug actions): `Some`
         // means the statement ran; `None` would mean the poison swallowed it.

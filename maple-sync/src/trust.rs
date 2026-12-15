@@ -143,33 +143,15 @@ impl TrustFile {
     /// the restrictive mode from the start — creating it world-readable and
     /// chmod'ing afterwards leaves a window where the key is readable.
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-
-        let temp = path.with_extension("json.tmp");
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            file.write_all(json.as_bytes())?;
-            // Flush before the rename: otherwise a crash can publish an empty
-            // file over a good one, which is exactly what the temp-and-rename
-            // dance is supposed to prevent.
-            file.sync_all()?;
-        }
-
-        // An existing target may predate the mode-on-create above, or have
-        // been written by a build without it; rename preserves the *source*
-        // file's mode, so this is already covered — but a pre-existing loose
-        // mode on the temp path is not, hence create+truncate above.
-        std::fs::rename(&temp, path)?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        // An exclusive, randomly named file starts owner-only on Unix.
+        // Dropping it cleans up on every error, including a failed rename.
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
+        staged.as_file().sync_all()?;
+        staged.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -216,6 +198,7 @@ impl TrustFile {
 pub struct TrustStore {
     path: PathBuf,
     file: TrustFile,
+    unavailable_reason: Option<String>,
 }
 
 impl TrustStore {
@@ -232,7 +215,21 @@ impl TrustStore {
     ) -> anyhow::Result<Self> {
         let file = TrustFile::load_from(&path)?
             .unwrap_or_else(|| TrustFile::new(device_id, device_name));
-        Ok(Self { path, file })
+        Ok(Self { path, file, unavailable_reason: None })
+    }
+
+    /// Keep the local identity available after a load error, with no trusted
+    /// peers and no permission to overwrite the unreadable file.
+    pub fn unavailable(device_id: &str, device_name: &str, reason: String) -> Self {
+        Self {
+            path: TrustFile::path(),
+            file: TrustFile::new(device_id, device_name),
+            unavailable_reason: Some(reason),
+        }
+    }
+
+    pub fn unavailable_reason(&self) -> Option<&str> {
+        self.unavailable_reason.as_deref()
     }
 
     /// The store at the default location.
@@ -259,19 +256,33 @@ impl TrustStore {
         &self.file.peers
     }
 
+    /// Publish a changed snapshot in memory only after its file is in place.
+    /// Even no-op mutations must report an unavailable store to their callers.
+    fn edit(&mut self, change: impl FnOnce(&mut TrustFile) -> bool) -> anyhow::Result<bool> {
+        if let Some(reason) = self.unavailable_reason() {
+            anyhow::bail!("trust store unavailable: {reason}");
+        }
+        let mut next = self.file.clone();
+        let changed = change(&mut next);
+        if changed {
+            next.save_to(&self.path)?;
+            self.file = next;
+        }
+        Ok(changed)
+    }
+
     /// Store a peer's key and persist immediately.
     pub fn upsert_peer(&mut self, peer: TrustedPeer) -> anyhow::Result<()> {
-        self.file.upsert_peer(peer);
-        self.file.save_to(&self.path)
+        self.edit(|file| {
+            file.upsert_peer(peer);
+            true
+        })?;
+        Ok(())
     }
 
     /// Forget a peer. Returns whether it was there.
     pub fn remove_peer(&mut self, device_id: &str) -> anyhow::Result<bool> {
-        let removed = self.file.remove_peer(device_id);
-        if removed {
-            self.file.save_to(&self.path)?;
-        }
-        Ok(removed)
+        self.edit(|file| file.remove_peer(device_id))
     }
 
     /// Record the address a peer was last reached at, if it changed.
@@ -280,14 +291,17 @@ impl TrustStore {
     /// successful pass, and rewriting a key file every few minutes for no
     /// reason is a needless chance to be interrupted mid-rename.
     pub fn note_address(&mut self, device_id: &str, address: &str) -> anyhow::Result<()> {
-        let Some(peer) = self.file.peers.iter_mut().find(|p| p.device_id == device_id) else {
-            return Ok(());
-        };
-        if peer.address.as_deref() == Some(address) {
-            return Ok(());
-        }
-        peer.address = Some(address.to_owned());
-        self.file.save_to(&self.path)
+        self.edit(|file| {
+            let Some(peer) = file.peers.iter_mut().find(|p| p.device_id == device_id) else {
+                return false;
+            };
+            if peer.address.as_deref() == Some(address) {
+                return false;
+            }
+            peer.address = Some(address.to_owned());
+            true
+        })?;
+        Ok(())
     }
 }
 
@@ -346,6 +360,17 @@ mod tests {
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn save_never_reuses_a_preexisting_staging_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_trust.json");
+        let old_temp = path.with_extension("json.tmp");
+        std::fs::write(&old_temp, b"unrelated file").unwrap();
+        sample().save_to(&path).unwrap();
+        assert_eq!(std::fs::read(old_temp).unwrap(), b"unrelated file");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -487,6 +512,62 @@ mod store_tests {
             store.peer("dev-b").unwrap().address.as_deref(),
             Some("192.168.1.31:7645")
         );
+    }
+
+    #[test]
+    fn failed_publication_keeps_the_last_persisted_trust_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trust = store(&dir);
+        let mut peer = TrustedPeer {
+            device_id: "dev-b".into(),
+            key: PeerKey::from_bytes([1; 32]),
+            address: None,
+        };
+        trust.upsert_peer(peer.clone()).unwrap();
+        // Force publication to fail even when tests run with elevated privileges.
+        let saved = dir.path().join("saved");
+        std::fs::rename(trust.path(), &saved).unwrap();
+        std::fs::create_dir(trust.path()).unwrap();
+        peer.key = PeerKey::from_bytes([9; 32]);
+        assert!(trust.upsert_peer(peer.clone()).is_err());
+        assert_eq!(trust.peer("dev-b").unwrap().key.as_bytes(), &[1; 32]);
+        peer.device_id = "dev-c".into();
+        assert!(trust.upsert_peer(peer).is_err());
+        assert!(trust.peer("dev-c").is_none());
+        assert!(trust.note_address("dev-b", "127.0.0.1:1234").is_err());
+        assert!(trust.peer("dev-b").unwrap().address.is_none());
+        assert!(trust.remove_peer("dev-b").is_err());
+        assert!(trust.peer("dev-b").is_some());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        std::fs::remove_dir(trust.path()).unwrap();
+        std::fs::rename(saved, trust.path()).unwrap();
+        trust.note_address("dev-b", "127.0.0.1:1234").unwrap();
+        let reopened = store(&dir);
+        assert_eq!(reopened.peers().len(), 1);
+        let peer = reopened.peer("dev-b").unwrap();
+        assert_eq!(peer.key.as_bytes(), &[1; 32]);
+        assert_eq!(peer.address.as_deref(), Some("127.0.0.1:1234"));
+    }
+
+    #[test]
+    fn unavailable_store_rejects_all_mutations_and_preserves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut trust = TrustStore::unavailable("dev-a", "Workstation", "corrupt file".into());
+        trust.path = dir.path().join("sync_trust.json");
+        std::fs::write(trust.path(), b"corrupt").unwrap();
+        assert_eq!(trust.device_id(), "dev-a");
+        assert_eq!(trust.unavailable_reason(), Some("corrupt file"));
+        assert!(trust.remove_peer("unknown").is_err());
+        assert!(trust.note_address("unknown", "127.0.0.1:1234").is_err());
+        assert!(trust.upsert_peer(TrustedPeer {
+            device_id: "dev-b".into(),
+            key: PeerKey::from_bytes([9; 32]),
+            address: None,
+        }).is_err());
+        assert!(trust.peers().is_empty());
+        assert_eq!(std::fs::read(trust.path()).unwrap(), b"corrupt");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

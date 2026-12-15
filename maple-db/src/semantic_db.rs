@@ -185,8 +185,7 @@ impl Database {
                     row.get::<_, String>(2)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -230,8 +229,7 @@ impl Database {
         let mut stmt = self.conn.prepare(&sql)?;
         let fetched: Vec<LibraryImage> = stmt
             .query_map(rusqlite::params_from_iter(sql_params), crate::row_to_library_image)?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
 
         // Reorder to match `ids`.
         let mut by_id: std::collections::HashMap<i64, LibraryImage> =

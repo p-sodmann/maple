@@ -16,17 +16,16 @@ use crate::transforms::EmbeddingMatrix;
 /// Load all assigned face embeddings and the full person list into an
 /// in-memory matrix for cosine-similarity suggestion matching (built once
 /// per image load; see [`EmbeddingMatrix`]).
-pub fn load_embedding_matrix(db: &Arc<Mutex<maple_db::Database>>) -> EmbeddingMatrix {
+pub fn load_embedding_matrix(db: &Arc<Mutex<maple_db::Database>>) -> anyhow::Result<EmbeddingMatrix> {
     let guard = lock_db(db);
-    let known = guard.all_assigned_face_embeddings().unwrap_or_default();
+    let known = guard.all_assigned_face_embeddings()?;
     let persons: Vec<(i64, String)> = guard
-        .search_persons("")
-        .unwrap_or_default()
+        .search_persons("")?
         .into_iter()
         .map(|p| (p.id, p.name))
         .collect();
     drop(guard);
-    EmbeddingMatrix::from_rows(known, persons)
+    Ok(EmbeddingMatrix::from_rows(known, persons))
 }
 
 /// Assign `face_id` to an existing person and refresh their representative

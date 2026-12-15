@@ -749,7 +749,8 @@ fn decoded<'a>(cache: &'a mut Vec<Decoded>, path: &Path) -> Option<&'a Decoded> 
         tracing::warn!(target: "maple::import::tournament", "fetch {path:?}: {e:#}");
         return None;
     }
-    let (rgb, w, h) = match maple_import::preview::render_to_rgb(path, MAX_SOURCE_PX) {
+    let render = || maple_import::preview::render_to_rgb(path, MAX_SOURCE_PX);
+    let (rgb, w, h) = match maple_import::read_metrics::measure(render) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(target: "maple::import::tournament", "decode {path:?}: {e}");

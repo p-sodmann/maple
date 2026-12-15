@@ -1,17 +1,20 @@
 //! Full-resolution async image loader for the detail window (pure-Rust).
 //!
-//! Threading model: a watchdog thread spawns an inner decode thread and waits
-//! at most 30 seconds for a result, then delivers exactly one outcome to the
+//! Threading model: a watchdog thread runs the decode under a shared
+//! [`StallLimit`] and waits at most 30 seconds for a result, then delivers exactly one outcome to the
 //! Slint event loop via [`slint::Weak::upgrade_in_event_loop`].  The window's
 //! `loading` flag is always cleared exactly once, on success *or* timeout.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer, SharedString};
 
-use maple_import::{decode_image, decode_image_bytes, is_raw_format, raw_preview_supported};
+use maple_import::budget::DEFAULT_STALL_LIMIT;
+use maple_import::{
+    decode_image, decode_image_bytes, is_raw_format, raw_preview_supported, Budgeted, StallLimit,
+};
 
 use crate::remote::RemoteBlobs;
 use crate::DetailWindow;
@@ -57,23 +60,25 @@ pub enum Source {
 ///   • failure / 30-second timeout → sets `error-text`, clears `loading`.
 pub fn load_full_image(source: Source, window: slint::Weak<DetailWindow>) {
     std::thread::spawn(move || {
-        let (tx, rx) = mpsc::channel::<Result<RgbBuf, String>>();
-
-        // Inner decode thread so a hung decode (e.g. unavailable mount, or a
-        // master that accepted the connection and then went quiet) can be
-        // abandoned by the timeout below instead of blocking forever.
-        std::thread::spawn(move || {
-            let _ = tx.send(match &source {
-                Source::Disk(path) => decode_to_rgb(path),
-                Source::Master { blobs, hash, origin_path, held_on } => {
-                    fetch_and_decode(blobs, hash, origin_path, held_on)
-                }
-            });
-        });
-
-        let outcome = rx
-            .recv_timeout(LOAD_TIMEOUT)
-            .unwrap_or_else(|_| Err("Image took too long to load".to_owned()));
+        // The decode runs on its own thread so a hung read (an unavailable
+        // mount, or a master that accepted the connection and then went
+        // quiet) can be abandoned by the timeout instead of blocking forever.
+        // The limit bounds how many such threads pile up while the user
+        // keeps paging through photos on storage that has stopped answering.
+        static LOADS: OnceLock<StallLimit> = OnceLock::new();
+        let loads = LOADS.get_or_init(|| StallLimit::new(DEFAULT_STALL_LIMIT));
+        let outcome = match loads.run(LOAD_TIMEOUT, move || match &source {
+            Source::Disk(path) => decode_to_rgb(path),
+            Source::Master { blobs, hash, origin_path, held_on } => {
+                fetch_and_decode(blobs, hash, origin_path, held_on)
+            }
+        }) {
+            Budgeted::Done(result) => result,
+            Budgeted::TimedOut => Err("Image took too long to load".to_owned()),
+            Budgeted::Saturated => {
+                Err("Earlier images are still loading. The storage may not be responding.".to_owned())
+            }
+        };
 
         let _ = window.upgrade_in_event_loop(move |w| match outcome {
             Ok(buf) => {
@@ -133,6 +138,7 @@ fn fetch_and_decode(
         return Err(msg);
     }
 
+    let _read = crate::performance::track_read();
     let bytes = blobs.original(hash, false).map_err(|e| {
         // The handle can be cleared between the check above and here — a role
         // switch, an unpairing — so the same state gets the same words.
@@ -173,6 +179,7 @@ fn decode_to_rgb(path: &Path) -> Result<RgbBuf, String> {
         return Err(msg);
     }
 
+    let _read = crate::performance::track_read();
     let img = decode_image(path).map_err(|e| {
         let msg = format!("Failed to load image: {e}");
         tracing::warn!("image_loader: {msg} ({})", path.display());

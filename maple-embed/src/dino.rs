@@ -1,7 +1,7 @@
 //! Engine 4 — DINOv2, the baseline the cheap engines are measured against.
 //!
 //! It lives here rather than beside the other three in `maple-import`
-//! because it needs the ONNX session, and `maple-db` is the crate that owns
+//! because it needs the ONNX session, and `maple-embed` is the crate that owns
 //! inference. `maple-import` must stay free of `ort` — it is on the import
 //! path of every build, including ones with no model at all.
 //!
@@ -21,7 +21,7 @@ use maple_state::StackSettings;
 const NAME: &str = "dinov2";
 
 pub struct DinoEngine {
-    embedder: crate::models::OnnxImageEmbedder,
+    embedder: crate::OnnxImageEmbedder,
     model: String,
 }
 
@@ -30,7 +30,7 @@ impl DinoEngine {
     /// from the Hub on first use.
     pub fn load(settings: &StackSettings) -> Result<Self> {
         Ok(Self {
-            embedder: crate::load_onnx_embedder(settings)?,
+            embedder: crate::load_image_embedder(settings)?,
             model: settings.model_repo.clone(),
         })
     }
@@ -68,7 +68,7 @@ impl SessionEngine for DinoEngine {
         // Cosine runs to -1 for opposed vectors, which would put the
         // distance at 2. Clamping keeps every engine on one 0..=1 scale so
         // the harness can print them in the same column.
-        (1.0 - crate::models::image_cosine_similarity(a.values(), b.values())).clamp(0.0, 1.0)
+        (1.0 - crate::image_cosine_similarity(a.values(), b.values())).clamp(0.0, 1.0)
     }
 }
 

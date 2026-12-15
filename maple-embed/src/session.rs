@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use ort::session::builder::GraphOptimizationLevel;
 use tracing::info;
 
-use super::device::ModelDevice;
+use crate::device::ModelDevice;
 
 /// A loaded ONNX model ready for inference.
 pub struct OnnxSession {

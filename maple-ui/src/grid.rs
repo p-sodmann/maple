@@ -33,7 +33,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -46,10 +46,13 @@ use maple_import::raw_preview_supported;
 
 use crate::paging::{PageCursor, PAGE_SIZE};
 use crate::remote::RemoteBlobs;
-use crate::services::images::{count_library, search_library};
+use crate::services::images::{LibraryCounts, search_library};
 use crate::thumbnail;
 use crate::transforms::{append_date_groups, score_caption};
 use crate::{DateGroup, ThumbItem};
+
+mod work;
+use work::{Queries, WorkQueue};
 
 const POLL_MS: u64 = 32;
 
@@ -62,9 +65,9 @@ enum GridMsg {
         offset: usize,
         records: Vec<LibraryImage>,
     },
-    /// Row count of the whole (unpaged) result set, sent once per load.
-    /// `None` when the query has no countable total (hybrid search).
-    Total(Option<usize>),
+    /// Unpaged query total and remote originals, sent once per load.
+    Counts(LibraryCounts),
+    ReadFailed(anyhow::Error),
     /// One thumbnail finished — carries decoded RGB pixels.
     Thumb {
         index: usize,
@@ -88,6 +91,26 @@ enum GridMsg {
     PageDone,
 }
 
+/// Both worker paths must finish on error without publishing replacement rows.
+fn page_result(
+    result: anyhow::Result<(Vec<LibraryImage>, Option<LibraryCounts>)>,
+    tx: &mpsc::Sender<GridMsg>,
+) -> Option<Vec<LibraryImage>> {
+    match result {
+        Ok((rows, counts)) => {
+            if let Some(counts) = counts {
+                tx.send(GridMsg::Counts(counts)).ok()?;
+            }
+            Some(rows)
+        }
+        Err(err) => {
+            let _ = tx.send(GridMsg::ReadFailed(err));
+            let _ = tx.send(GridMsg::PageDone);
+            None
+        }
+    }
+}
+
 // ── Public interface ─────────────────────────────────────────────
 
 /// Thumbnail grid that reloads from the DB on demand.
@@ -95,73 +118,73 @@ enum GridMsg {
 /// Cheap to clone — all internal state is reference-counted, so a clone shares
 /// the same backing model and record list.
 #[derive(Clone)]
-pub struct LibraryGrid {
+pub struct LibraryGrid(Rc<GridState>);
+
+impl std::ops::Deref for LibraryGrid {
+    type Target = GridState;
+
+    fn deref(&self) -> &GridState {
+        &self.0
+    }
+}
+
+pub struct GridState {
     model: Rc<VecModel<ThumbItem>>,
     date_groups: Rc<VecModel<DateGroup>>,
     records: Rc<RefCell<Vec<LibraryImage>>>,
     db: Arc<Mutex<maple_db::Database>>,
     cache: Arc<ThumbnailCache>,
     quality: u8,
-    thumb_px: Rc<Cell<u32>>,
-    date_view: Rc<Cell<bool>>,
-    generation: Rc<Cell<u64>>,
+    thumb_px: Cell<u32>,
+    date_view: Cell<bool>,
+    generation: Cell<u64>,
+    queries: Queries,
+    thumbnails: Arc<WorkQueue<(usize, LibraryImage)>>,
+    resume_thumbs: Cell<bool>,
     /// Query of the current load, with its ordering already applied. Each
     /// page re-uses it with a different `limit`/`offset`.
-    query: Rc<RefCell<SearchQuery>>,
+    query: RefCell<SearchQuery>,
     /// Paging state for the current load — reset by `load()`, advanced by
     /// `request_more()` and by each arriving page.
-    cursor: Rc<RefCell<PageCursor>>,
+    cursor: RefCell<PageCursor>,
     /// Sender for the current generation's pages. Workers from a superseded
     /// load keep the old one, whose receiver `load()` has already dropped.
-    tx: Rc<RefCell<Option<mpsc::Sender<GridMsg>>>>,
-    rx: Rc<RefCell<Option<mpsc::Receiver<GridMsg>>>>,
+    tx: RefCell<Option<mpsc::Sender<GridMsg>>>,
+    rx: RefCell<Option<mpsc::Receiver<GridMsg>>>,
     /// Page workers that have not signalled `PageDone` yet. The poller runs
     /// only while this is non-zero, so an idle grid costs no timer wakeups.
-    active_pages: Rc<Cell<usize>>,
-    polling: Rc<Cell<bool>>,
+    active_pages: Cell<usize>,
+    polling: Cell<bool>,
     /// Notified with the unpaged row count of the current query (`None`
     /// while unknown) — the header's photo count, which can no longer be
     /// read off the loaded item count.
     total_hook: TotalHook,
     /// Current poller; replaced (and thereby stopped) on each `load()`.
-    timer: Rc<RefCell<Option<Timer>>>,
+    timer: RefCell<Option<Timer>>,
     /// When set, placeholder tiles are built pre-selected according to this
     /// membership set as the in-flight `load()`'s results stream in —
     /// closes the race where `apply_membership()` runs before the
     /// background query has delivered its first batch (nothing to mark yet)
     /// by applying the same intent to whatever arrives afterward. See
     /// `apply_membership`/`clear_selection`.
-    pending_membership: Rc<RefCell<Option<HashSet<i64>>>>,
+    pending_membership: RefCell<Option<HashSet<i64>>>,
 }
 
 type ReloadHook = Rc<dyn Fn()>;
 /// Sink for the current query's total row count (see `on_total_count`).
-type TotalHook = Rc<RefCell<Option<Rc<dyn Fn(Option<usize>)>>>>;
+type TotalHook = RefCell<Option<Rc<dyn Fn(anyhow::Result<Option<LibraryCounts>>)>>>;
 /// What `register` stores for `request_reload` to act on — see `REFRESH_HANDLE`.
-type RefreshHandle = (LibraryGrid, Rc<RefCell<SearchQuery>>, ReloadHook);
+type RefreshHandle = (Weak<GridState>, ReloadHook);
 
 thread_local! {
-    /// The app's single `LibraryGrid` + its last-used query, registered once
-    /// from `run()`. Lets any other window (rotation, library restructure, …)
-    /// ask the library to refresh after an out-of-band change, without
-    /// `LibraryGrid`/`SearchQuery` having to be threaded through that
-    /// window's own constructor.
-    ///
-    /// The third element is a "same-context refresh" hook — re-applies the
-    /// active select-mode target's membership (if any) after the reload,
-    /// since a fresh `load()` always starts every tile unselected and has
-    /// no way to know about `select_target` on its own (see `lib.rs`'s
-    /// `resync_selection`). Called by both `request_reload` and the
-    /// date-view toggle, the two places that reload with the *same* query
-    /// rather than switching to a new context.
+    /// Other windows may request a refresh without keeping the grid or its
+    /// decoder threads alive after the main window closes.
     static REFRESH_HANDLE: RefCell<Option<RefreshHandle>> = const { RefCell::new(None) };
 }
 
-/// Register the app's `LibraryGrid`, its current-query cell, and the
-/// select-mode resync hook. Called once from `run()` right after all three
-/// are constructed.
-pub fn register(grid: LibraryGrid, current_query: Rc<RefCell<SearchQuery>>, on_reloaded: ReloadHook) {
-    REFRESH_HANDLE.with(|cell| *cell.borrow_mut() = Some((grid, current_query, on_reloaded)));
+/// Register the grid and the hook that resyncs selection after a refresh.
+pub fn register(grid: &LibraryGrid, on_reloaded: ReloadHook) {
+    REFRESH_HANDLE.with(|cell| *cell.borrow_mut() = Some((Rc::downgrade(&grid.0), on_reloaded)));
 }
 
 /// Re-read the library grid without disturbing it, then re-apply any active
@@ -178,8 +201,8 @@ pub fn register(grid: LibraryGrid, current_query: Rc<RefCell<SearchQuery>>, on_r
 /// the top of their library. The scanner alone would do it every minute.
 pub fn request_reload() {
     REFRESH_HANDLE.with(|cell| {
-        if let Some((grid, ..)) = cell.borrow().as_ref() {
-            grid.refresh();
+        if let Some(state) = cell.borrow().as_ref().and_then(|(grid, _)| grid.upgrade()) {
+            LibraryGrid(state).refresh();
         }
     });
 }
@@ -191,7 +214,7 @@ pub fn request_reload() {
 /// do would apply it to the tiles that are about to be replaced.
 fn notify_reloaded() {
     let hook = REFRESH_HANDLE
-        .with(|cell| cell.borrow().as_ref().map(|(_, _, on_reloaded)| on_reloaded.clone()));
+        .with(|cell| cell.borrow().as_ref().map(|(_, on_reloaded)| on_reloaded.clone()));
     if let Some(hook) = hook {
         hook();
     }
@@ -204,26 +227,31 @@ impl LibraryGrid {
         quality: u8,
         thumb_px: u32,
     ) -> Self {
-        Self {
+        Self(Rc::new(GridState {
             model: Rc::new(VecModel::default()),
             date_groups: Rc::new(VecModel::default()),
             records: Rc::new(RefCell::new(Vec::new())),
             db,
             cache,
             quality,
-            thumb_px: Rc::new(Cell::new(thumb_px)),
-            date_view: Rc::new(Cell::new(false)),
-            generation: Rc::new(Cell::new(0)),
-            query: Rc::new(RefCell::new(SearchQuery::default())),
-            cursor: Rc::new(RefCell::new(PageCursor::default())),
-            tx: Rc::new(RefCell::new(None)),
-            rx: Rc::new(RefCell::new(None)),
-            active_pages: Rc::new(Cell::new(0)),
-            polling: Rc::new(Cell::new(false)),
-            total_hook: Rc::new(RefCell::new(None)),
-            timer: Rc::new(RefCell::new(None)),
-            pending_membership: Rc::new(RefCell::new(None)),
-        }
+            thumb_px: Cell::new(thumb_px),
+            date_view: Cell::new(false),
+            generation: Cell::new(0),
+            queries: Queries::new(1),
+            thumbnails: Arc::new(WorkQueue::new(
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+            )),
+            resume_thumbs: Cell::new(false),
+            query: RefCell::new(SearchQuery::default()),
+            cursor: RefCell::new(PageCursor::default()),
+            tx: RefCell::new(None),
+            rx: RefCell::new(None),
+            active_pages: Cell::new(0),
+            polling: Cell::new(false),
+            total_hook: RefCell::new(None),
+            timer: RefCell::new(None),
+            pending_membership: RefCell::new(None),
+        }))
     }
 
     /// The backing model — bind to the `library-items` window property.
@@ -259,7 +287,7 @@ impl LibraryGrid {
     /// Register the sink for the current query's total row count. Called
     /// once, from `run()`; fires on every `load()` (with `None`, the count
     /// not being known yet) and again when the count query returns.
-    pub fn on_total_count(&self, hook: impl Fn(Option<usize>) + 'static) {
+    pub fn on_total_count(&self, hook: impl Fn(anyhow::Result<Option<LibraryCounts>>) + 'static) {
         *self.total_hook.borrow_mut() = Some(Rc::new(hook));
     }
 
@@ -270,7 +298,10 @@ impl LibraryGrid {
     pub fn load(&self, query: SearchQuery) {
         let gen_id = self.generation.get() + 1;
         self.generation.set(gen_id);
+        self.queries.reset(gen_id);
+        self.thumbnails.reset(gen_id);
 
+        self.resume_thumbs.set(false);
         // Drop the previous poller (stops it) and clear the grid. A fresh
         // load starts with no pre-selection intent — callers that want it
         // call `apply_membership()` afterward, which re-arms
@@ -283,7 +314,7 @@ impl LibraryGrid {
         self.date_groups.set_vec(Vec::<DateGroup>::new());
         self.records.borrow_mut().clear();
         self.cursor.borrow_mut().reset();
-        self.report_total(None);
+        self.report_total(Ok(None));
 
         // The ordering has to come from SQL. Sorting here would only ever
         // sort one page within itself, and page 2 would then interleave
@@ -337,6 +368,9 @@ impl LibraryGrid {
         // of `apply_refresh` asks for it again.
         let gen_id = self.generation.get() + 1;
         self.generation.set(gen_id);
+        self.queries.reset(gen_id);
+        self.thumbnails.reset(gen_id);
+        self.resume_thumbs.set(self.active_pages.get() > 0);
         *self.timer.borrow_mut() = None;
         self.polling.set(false);
         self.active_pages.set(0);
@@ -345,16 +379,19 @@ impl LibraryGrid {
         *self.tx.borrow_mut() = Some(tx.clone());
         *self.rx.borrow_mut() = Some(rx);
 
+        // Suspend paging until refreshed() re-establishes the offset. A
+        // failed refresh keeps the old rows and waits for an explicit retry.
+        self.cursor.borrow_mut().abandon();
         let query = self.query.borrow().clone().with_limit(loaded).with_offset(0);
         let db = self.db.clone();
         self.active_pages.set(1);
         tracing::debug!("library refresh: re-reading {loaded} rows");
 
-        std::thread::spawn(move || {
-            let records = search_library(&db, &query);
-            let _ = tx.send(GridMsg::Total(count_library(&db, &query)));
-            let _ = tx.send(GridMsg::Refresh { records, asked_for: loaded });
-            let _ = tx.send(GridMsg::PageDone);
+        self.queries.query(gen_id, move || {
+            if let Some(records) = page_result(search_library(&db, &query, true), &tx) {
+                let _ = tx.send(GridMsg::Refresh { records, asked_for: loaded });
+                let _ = tx.send(GridMsg::PageDone);
+            }
         });
 
         self.start_poller(gen_id);
@@ -365,13 +402,31 @@ impl LibraryGrid {
         if !self.rows_differ(&fresh) {
             // The overwhelmingly common case — a scan that changed something
             // elsewhere in the library, or a sync pass that merged metadata
-            // for rows below the fold. Touch nothing: no model reset, no
-            // re-decode, no repaint.
-            self.cursor.borrow_mut().refreshed(fresh.len(), asked_for);
+            // for rows below the fold. Keep the existing tiles.
+            // Detail and export use the records behind the tiles. Moving a
+            // pair to another folder can leave every pixel and label intact.
+            let len = fresh.len();
+            let previous = self.records.replace(fresh);
+            {
+                let records = self.records.borrow();
+                if previous.iter().zip(records.iter()).any(|(old, new)| old.path != new.path) {
+                    self.resume_thumbs.set(true);
+                }
+                if previous.iter().zip(records.iter()).any(|(old, new)| {
+                    old.meta.taken_at.unwrap_or(old.added_at) != new.meta.taken_at.unwrap_or(new.added_at)
+                }) {
+                    let mut groups = Vec::new();
+                    append_date_groups(&mut groups, &records, 0);
+                    sync_date_groups(&self.date_groups, &groups);
+                }
+            }
+            self.resume_missing_thumbs();
+            self.cursor.borrow_mut().refreshed(len, asked_for);
             self.fetch_next_page();
             return;
         }
 
+        self.resume_thumbs.set(false);
         // Index every tile that is already decoded by the row it belongs to,
         // so a photo that has not changed keeps its pixels. Keyed on the
         // content hash as well as the id: a rotation keeps the id and mints a
@@ -447,6 +502,20 @@ impl LibraryGrid {
             || records.iter().zip(fresh).any(|(old, new)| !same_tile(old, new))
     }
 
+    // A refresh replaces the reply channel even when the query fails or
+    // returns identical rows. Resume interrupted tiles on the new channel.
+    fn resume_missing_thumbs(&self) {
+        if !self.resume_thumbs.replace(false) {
+            return;
+        }
+        let work = self.records.borrow().iter().enumerate()
+            .filter(|(index, _)| self.model.row_data(*index)
+                .is_some_and(|tile| !tile.loaded && !tile.unsupported && tile.held_on.is_empty()))
+            .map(|(index, rec)| (index, rec.clone()))
+            .collect();
+        self.spawn_thumbs(work);
+    }
+
     /// Decode thumbnails for rows that have none, at their new indices.
     fn spawn_thumbs(&self, work: Vec<(usize, LibraryImage)>) {
         if work.is_empty() {
@@ -461,10 +530,7 @@ impl LibraryGrid {
         let thumb_px = self.thumb_px.get();
 
         self.active_pages.set(self.active_pages.get() + 1);
-        std::thread::spawn(move || {
-            decode_thumbs(&tx, &work, thumb_px, quality, &cache);
-            let _ = tx.send(GridMsg::PageDone);
-        });
+        decode_thumbs(&self.thumbnails, gen_id, tx, work, thumb_px, quality, cache);
         self.start_poller(gen_id);
     }
 
@@ -482,7 +548,7 @@ impl LibraryGrid {
         self.fetch_next_page();
     }
 
-    /// Spawn the worker for the next page, if one is due (nothing already in
+    /// Submit the query for the next page, if one is due (nothing already in
     /// flight, listing not exhausted, view wants more than is loaded).
     fn fetch_next_page(&self) {
         let Some(offset) = self.cursor.borrow_mut().take_next_offset() else {
@@ -495,7 +561,8 @@ impl LibraryGrid {
         let gen_id = self.generation.get();
         let query = self.query.borrow().clone().with_limit(PAGE_SIZE).with_offset(offset);
         let db = self.db.clone();
-        let cache = self.cache.clone();
+        // A blocked query must not keep the thumbnail pool or cache alive.
+        let cache = Arc::downgrade(&self.cache);
         let quality = self.quality;
         let thumb_px = self.thumb_px.get();
         // The row count is a property of the query, not of the page.
@@ -504,14 +571,18 @@ impl LibraryGrid {
         self.active_pages.set(self.active_pages.get() + 1);
         tracing::debug!("library page: offset {offset}, {PAGE_SIZE} rows");
 
-        // ── Worker thread (unchanged threading model) ─────────────
-        std::thread::spawn(move || {
-            let records = search_library(&db, &query);
-
-            if with_total {
-                let _ = tx.send(GridMsg::Total(count_library(&db, &query)));
+        let thumbnails = Arc::downgrade(&self.thumbnails);
+        self.queries.query(gen_id, move || {
+            let Some(records) = page_result(search_library(&db, &query, with_total), &tx)
+            else {
+                return;
+            };
+            let (Some(thumbnails), Some(cache)) = (thumbnails.upgrade(), cache.upgrade()) else {
+                return;
+            };
+            if tx.send(GridMsg::Page { offset, records: records.clone() }).is_err() {
+                return;
             }
-            let _ = tx.send(GridMsg::Page { offset, records: records.clone() });
 
             // A page is contiguous, so its absolute row indices are just the
             // offset plus the position. A refresh's are not, which is why
@@ -521,9 +592,7 @@ impl LibraryGrid {
                 .enumerate()
                 .map(|(i, rec)| (offset + i, rec))
                 .collect();
-            decode_thumbs(&tx, &work, thumb_px, quality, &cache);
-
-            let _ = tx.send(GridMsg::PageDone);
+            decode_thumbs(&thumbnails, gen_id, tx, work, thumb_px, quality, cache);
         });
 
         self.start_poller(gen_id);
@@ -539,56 +608,59 @@ impl LibraryGrid {
         self.polling.set(true);
 
         let timer = Timer::default();
-        let slot = self.timer.clone();
-        let grid = self.clone();
+        // The grid owns this timer. Let the final window release both even
+        // if a page never replies.
+        let weak = Rc::downgrade(&self.0);
 
         timer.start(TimerMode::Repeated, Duration::from_millis(POLL_MS), move || {
-            // Superseded by a newer load → do nothing, ever. `load()` drops
-            // this timer (which stops it) before starting the replacement,
-            // so this is belt and braces; it deliberately does *not* stop
-            // `slot`, which by now holds the *new* load's poller.
-            if grid.generation.get() != gen_id {
-                return;
-            }
-
-            loop {
-                let Some(msg) = grid.rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok()) else {
-                    return;
-                };
-                match msg {
-                    GridMsg::Page { offset, records } => grid.append_page(offset, records),
-                    GridMsg::Refresh { records, asked_for } => {
-                        grid.apply_refresh(records, asked_for)
-                    }
-                    GridMsg::Total(total) => grid.report_total(total),
-                    GridMsg::Thumb { index, rgb, width, height } => {
-                        if let Some(mut item) = grid.model.row_data(index) {
-                            item.image = rgb_to_image(&rgb, width, height);
-                            item.loaded = true;
-                            grid.model.set_row_data(index, item);
-                        }
-                    }
-                    GridMsg::Unsupported { index } => {
-                        if let Some(mut item) = grid.model.row_data(index) {
-                            item.unsupported = true;
-                            grid.model.set_row_data(index, item);
-                        }
-                    }
-                    GridMsg::PageDone => {
-                        grid.active_pages.set(grid.active_pages.get().saturating_sub(1));
-                        if grid.active_pages.get() == 0 {
-                            if let Some(t) = slot.borrow().as_ref() {
-                                t.stop();
-                            }
-                            grid.polling.set(false);
-                            return;
-                        }
-                    }
-                }
-            }
+            let Some(grid) = weak.upgrade().map(LibraryGrid) else { return };
+            grid.poll(gen_id);
         });
 
         *self.timer.borrow_mut() = Some(timer);
+    }
+
+    fn poll(&self, gen_id: u64) {
+        while self.generation.get() == gen_id {
+            let Some(msg) = self.rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok()) else {
+                return;
+            };
+            match msg {
+                GridMsg::Page { offset, records } => self.append_page(offset, records),
+                GridMsg::Refresh { records, asked_for } => {
+                    self.apply_refresh(records, asked_for)
+                }
+                GridMsg::Counts(counts) => self.report_total(Ok(Some(counts))),
+                GridMsg::ReadFailed(err) => {
+                    self.cursor.borrow_mut().abandon();
+                    self.resume_missing_thumbs();
+                    self.report_total(Err(err));
+                }
+                GridMsg::Thumb { index, rgb, width, height } => {
+                    if let Some(mut item) = self.model.row_data(index) {
+                        item.image = rgb_to_image(&rgb, width, height);
+                        item.loaded = true;
+                        self.model.set_row_data(index, item);
+                    }
+                }
+                GridMsg::Unsupported { index } => {
+                    if let Some(mut item) = self.model.row_data(index) {
+                        item.unsupported = true;
+                        self.model.set_row_data(index, item);
+                    }
+                }
+                GridMsg::PageDone => {
+                    self.active_pages.set(self.active_pages.get().saturating_sub(1));
+                    if self.active_pages.get() == 0 {
+                        if let Some(t) = self.timer.borrow().as_ref() {
+                            t.stop();
+                        }
+                        self.polling.set(false);
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     /// Append one page's records and tiles at the tail, in lockstep.
@@ -638,7 +710,7 @@ impl LibraryGrid {
         self.fetch_next_page();
     }
 
-    fn report_total(&self, total: Option<usize>) {
+    fn report_total(&self, total: anyhow::Result<Option<LibraryCounts>>) {
         let hook = self.total_hook.borrow().clone();
         if let Some(hook) = hook {
             hook(total);
@@ -703,7 +775,8 @@ impl LibraryGrid {
         let total = self.model.row_count() as i32;
 
         let records = self.records.borrow();
-        let mut membership_changed = false;
+        let mut additions = Vec::new();
+        let mut pending = Vec::new();
 
         for r in row0..=row1 {
             for c in col0..=col1 {
@@ -720,21 +793,21 @@ impl LibraryGrid {
                     let new_selected = if is_tap { !item.selected } else { true };
                     if new_selected != item.selected {
                         if let (Some(coll_id), Some(rec)) = (sync_collection, records.get(idx)) {
-                            let g = maple_db::lock_db(&self.db);
-                            let res = if new_selected {
-                                g.add_image_to_collection(coll_id, rec.id)
-                            } else {
-                                g.remove_image_from_collection(coll_id, rec.id)
-                            };
-                            if let Err(e) = res {
+                            if new_selected {
+                                additions.push((coll_id, rec.id));
+                                pending.push((idx, item));
+                                continue;
+                            }
+                            // Only a single tap can deselect a tile.
+                            if let Err(e) = maple_db::lock_db(&self.db)
+                                .remove_image_from_collection(coll_id, rec.id)
+                            {
                                 tracing::warn!(
                                     "collection select-sync image={} collection={coll_id}: {e}",
                                     rec.id
                                 );
+                                continue;
                             }
-                            // Released before the Slint model write below.
-                            drop(g);
-                            membership_changed = true;
                         }
                         item.selected = new_selected;
                         self.model.set_row_data(idx, item);
@@ -744,11 +817,13 @@ impl LibraryGrid {
         }
         drop(records);
 
-        if membership_changed {
-            if let Some(coll_id) = sync_collection {
-                if let Err(e) = maple_db::lock_db(&self.db).update_collection_representative(coll_id)
-                {
-                    tracing::warn!("update_collection_representative {coll_id}: {e}");
+        if !additions.is_empty() {
+            let failed = maple_db::lock_db(&self.db).add_images_to_collections(&additions);
+            // Slint callbacks can acquire the database, so release it first.
+            for ((idx, mut item), pair) in pending.into_iter().zip(additions) {
+                if !failed.contains(&pair) {
+                    item.selected = true;
+                    self.model.set_row_data(idx, item);
                 }
             }
         }
@@ -837,61 +912,43 @@ fn sync_date_groups(model: &VecModel<DateGroup>, new: &[DateGroup]) {
     }
 }
 
-/// Build the initial placeholder tile for a record (image filled in later).
-/// Decode thumbnails for `work` — `(absolute row index, record)` — in
-/// parallel, streaming each one back as it finishes.
-///
-/// Shared by page loading and in-place refresh. They differ only in whether
-/// the indices are contiguous, so the indices are carried rather than
-/// derived; letting each caller compute them separately is how a refresh
-/// would end up painting a photo onto the wrong tile.
+/// The queue shares one callback across the batch. Its final owner signals
+/// completion only after all in-flight tiles have sent their results.
+struct ThumbReplies(mpsc::Sender<GridMsg>);
+
+impl Drop for ThumbReplies {
+    fn drop(&mut self) {
+        let _ = self.0.send(GridMsg::PageDone);
+    }
+}
+
 fn decode_thumbs(
-    tx: &mpsc::Sender<GridMsg>,
-    work: &[(usize, LibraryImage)],
+    thumbnails: &WorkQueue<(usize, LibraryImage)>,
+    generation: u64,
+    tx: mpsc::Sender<GridMsg>,
+    work: Vec<(usize, LibraryImage)>,
     thumb_px: u32,
     quality: u8,
-    cache: &Arc<ThumbnailCache>,
+    cache: Arc<ThumbnailCache>,
 ) {
-    if work.is_empty() {
-        return;
-    }
-    let parallelism = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let chunk_size = (work.len() / parallelism).max(1);
-
+    let replies = ThumbReplies(tx);
     let blobs = crate::remote::blobs();
-    std::thread::scope(|scope| {
-        for chunk in work.chunks(chunk_size) {
-            let tx = tx.clone();
-            let cache = cache.clone();
-            let blobs = blobs.clone();
-            scope.spawn(move || {
-                for (index, rec) in chunk {
-                    let index = *index;
-                    // A row whose bytes are on a device this one cannot ask
-                    // keeps its "held on …" placeholder; dialling nothing to
-                    // find that out would spend a timeout per tile.
-                    if !held_on(rec, &blobs).is_empty() {
-                        continue;
-                    }
-                    match load_thumbnail(rec, thumb_px, quality, &cache, &blobs) {
-                        Ok((rgb, width, height)) => {
-                            let _ = tx.send(GridMsg::Thumb { index, rgb, width, height });
-                        }
-                        Err(e) => {
-                            tracing::warn!("Thumbnail failed for {}: {e}", rec.path.display());
-                            // A remote miss is transient — the master may be
-                            // asleep, or the hash may have moved under a
-                            // rotation — so the tile keeps its placeholder and
-                            // the next load tries again. "Unsupported" is
-                            // permanent, and claiming it here would be a lie
-                            // the user cannot clear.
-                            if !rec.locality.is_remote() && !raw_preview_supported(&rec.path) {
-                                let _ = tx.send(GridMsg::Unsupported { index });
-                            }
-                        }
-                    }
+    thumbnails.submit(generation, work, move |(index, rec)| {
+        if !held_on(&rec, &blobs).is_empty() {
+            return;
+        }
+        match load_thumbnail(&rec, thumb_px, quality, &cache, &blobs) {
+            Ok((rgb, width, height)) => {
+                let _ = replies.0.send(GridMsg::Thumb { index, rgb, width, height });
+            }
+            Err(e) => {
+                tracing::warn!("Thumbnail failed for {}: {e}", rec.path.display());
+                // A remote miss may be transient. Keep its placeholder so
+                // the next load tries again.
+                if !rec.locality.is_remote() && !raw_preview_supported(&rec.path) {
+                    let _ = replies.0.send(GridMsg::Unsupported { index });
                 }
-            });
+            }
         }
     });
 }
@@ -925,8 +982,10 @@ fn same_tile(old: &LibraryImage, new: &LibraryImage) -> bool {
         && old.hash == new.hash
         && old.status == new.status
         && old.locality == new.locality
+        && old.origin_device == new.origin_device
         && old.meta.filename == new.meta.filename
         && old.stack_size == new.stack_size
+        && score_caption(old.search_hit.as_ref()) == score_caption(new.search_hit.as_ref())
 }
 
 fn placeholder_item(rec: &LibraryImage, selected: bool) -> ThumbItem {
@@ -973,6 +1032,8 @@ fn load_thumbnail(
     cache: &ThumbnailCache,
     blobs: &RemoteBlobs,
 ) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    // Count one load per tile, including cache hits and any cache fill.
+    let _read = crate::performance::track_read();
     if let Some(hash) = rec.hash {
         if let Some(webp) = cache.get(&hash) {
             return thumbnail::decode_webp_rgb(&webp);
@@ -1012,6 +1073,195 @@ fn load_thumbnail(
 mod tests {
     use super::*;
     use maple_db::{ImageStatus, Locality};
+
+    fn test_grid(dir: &tempfile::TempDir) -> LibraryGrid {
+        let db = maple_db::Database::open(&dir.path().join("library.db")).unwrap();
+        let cache = Arc::new(ThumbnailCache::open(dir.path()).unwrap());
+        LibraryGrid::new(Arc::new(Mutex::new(db)), cache, 80, 160)
+    }
+
+    fn drain(grid: &LibraryGrid) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while grid.polling.get() {
+            grid.poll(grid.generation.get());
+            assert!(std::time::Instant::now() < deadline, "page did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(grid.active_pages.get(), 0);
+    }
+
+    #[test]
+    fn rapid_search_and_refresh_do_not_stack_waiters_behind_a_locked_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = test_grid(&dir);
+        let db = grid.db.lock().unwrap();
+        db.insert_image(&dir.path().join("final.jpg"), &[1; 32], 1).unwrap();
+        for _ in 0..50 {
+            grid.load(SearchQuery::default().with_text("earlier"));
+            grid.refresh();
+        }
+        grid.load(SearchQuery::default());
+        // The grid, at most one running read and only the latest pending read.
+        assert!(Arc::strong_count(&grid.db) <= 3);
+        drop(db);
+        drain(&grid);
+        assert_eq!(grid.model.row_count(), 1);
+    }
+
+    #[test]
+    fn empty_refresh_clears_tiles_and_groups_then_accepts_new_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = test_grid(&dir);
+        let path = dir.path().join("a.jpg");
+        grid.db.lock().unwrap().insert_image(&path, &[1; 32], 1).unwrap();
+        grid.load(SearchQuery::default());
+        drain(&grid);
+        assert_eq!(grid.date_groups.row_count(), 1);
+        grid.db.lock().unwrap().mark_missing(&path).unwrap();
+        grid.refresh();
+        drain(&grid);
+        assert!(grid.records.borrow().is_empty());
+        assert_eq!(grid.model.row_count(), 0);
+        assert_eq!(grid.date_groups.row_count(), 0);
+        grid.db.lock().unwrap().mark_present(&path).unwrap();
+        grid.refresh();
+        drain(&grid);
+        assert_eq!(grid.model.row_count(), 1);
+        assert_eq!(grid.date_groups.row_count(), 1);
+    }
+
+    #[test]
+    fn failed_refresh_holds_rows_until_retry_then_resumes_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = test_grid(&dir);
+        let failed = Rc::new(Cell::new(false));
+        let flag = failed.clone();
+        grid.on_total_count(move |result| flag.set(result.is_err()));
+        grid.db.lock().unwrap().insert_image(&dir.path().join("a.jpg"), &[1; 32], 1).unwrap();
+        grid.load(SearchQuery::default());
+        drain(&grid);
+        let old_id = grid.records.borrow()[0].id;
+        grid.active_pages.set(1);
+        grid.start_poller(grid.generation.get());
+        page_result(Err(anyhow::anyhow!("query failed")), grid.tx.borrow().as_ref().unwrap());
+        drain(&grid);
+        assert!(failed.get());
+        grid.request_more(500);
+        assert!(!grid.polling.get());
+        assert_eq!(grid.records.borrow()[0].id, old_id);
+
+        grid.db.lock().unwrap().insert_image(&dir.path().join("b.jpg"), &[2; 32], 1).unwrap();
+        grid.refresh();
+        drain(&grid);
+        assert!(!failed.get());
+        // Retry asks for one previously loaded row. Only a follow-up page
+        // at offset one can discover the other image.
+        let records = grid.records.borrow();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].id, records[1].id);
+    }
+
+    #[test]
+    fn unchanged_tiles_use_the_new_pair_paths_after_a_folder_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = maple_db::Database::open(&dir.path().join("library.db")).unwrap();
+        let cache = Arc::new(ThumbnailCache::open(dir.path()).unwrap());
+        let grid = LibraryGrid::new(Arc::new(Mutex::new(db)), cache, 80, 160);
+        let mut photo = row(1, "a.jpg");
+        photo.raw_path = Some("/photos/a.raf".into());
+        let mut tile = placeholder_item(&photo, true);
+        tile.loaded = true;
+        grid.model.push(tile);
+        grid.records.borrow_mut().push(photo.clone());
+        let detail = grid.records();
+        photo.path = "/photos/2026/a.jpg".into();
+        photo.raw_path = Some("/photos/2026/a.raf".into());
+        grid.apply_refresh(vec![photo.clone()], PAGE_SIZE);
+        assert_eq!(detail.borrow()[0].path, photo.path);
+        assert_eq!(detail.borrow()[0].raw_path, photo.raw_path);
+        let tile = grid.model.row_data(0).unwrap();
+        assert!(tile.loaded && tile.selected);
+    }
+
+    #[test]
+    fn closing_a_grid_during_a_blocked_page_releases_the_pool_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = maple_db::Database::open(&dir.path().join("library.db")).unwrap();
+        let db = Arc::new(Mutex::new(db));
+        let cache = Arc::new(ThumbnailCache::open(dir.path()).unwrap());
+        let grid = LibraryGrid::new(db.clone(), cache, 80, 160);
+        register(&grid, Rc::new(|| {}));
+        let pool = Arc::downgrade(&grid.thumbnails);
+        let cache = Arc::downgrade(&grid.cache);
+        let guard = db.lock().unwrap();
+        grid.load(SearchQuery::default());
+        drop(grid);
+        request_reload();
+        assert!(pool.upgrade().is_none());
+        assert!(cache.upgrade().is_none());
+        drop(guard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&db) > 1 {
+            assert!(std::time::Instant::now() < deadline, "page retained the library");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn page_done_follows_all_tiles_even_for_sparse_or_empty_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(ThumbnailCache::open(dir.path()).unwrap());
+        let webp = thumbnail::encode_webp_rgb(&[128; 12], 2, 2, 80);
+        cache.insert(&[1; 32], &webp).unwrap();
+        let queue = WorkQueue::new(2);
+        for indices in [vec![2, 9, 150], vec![]] {
+            let work = indices.iter().map(|&i| (i, row(i as i64, "tile.jpg"))).collect();
+            let (tx, rx) = mpsc::channel();
+            decode_thumbs(&queue, 0, tx, work, 160, 80, cache.clone());
+            let mut received = Vec::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    GridMsg::Thumb { index, .. } => received.push(index),
+                    GridMsg::PageDone => break,
+                    _ => panic!("unexpected batch response"),
+                }
+            }
+            received.sort_unstable();
+            assert_eq!(received, indices);
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_query_finishes_without_publishing_an_empty_page() {
+        let (tx, rx) = mpsc::channel();
+        let failure = Err(anyhow::anyhow!("database unavailable"));
+        assert!(page_result(failure, &tx).is_none());
+        assert!(matches!(rx.try_recv(), Ok(GridMsg::ReadFailed(_))));
+        assert!(matches!(rx.try_recv(), Ok(GridMsg::PageDone)));
+        assert!(rx.try_recv().is_err());
+
+        // A genuine empty result can replace the old view on retry.
+        let counts = LibraryCounts { total: Some(0), remote: Ok(0) };
+        assert!(page_result(Ok((Vec::new(), Some(counts))), &tx).unwrap().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(GridMsg::Counts(LibraryCounts {
+            total: Some(0), remote: Ok(0)
+        }))));
+    }
+
+    #[test]
+    fn failed_remote_count_preserves_the_page_and_is_not_reported_as_zero() {
+        let (tx, rx) = mpsc::channel();
+        let counts = LibraryCounts { total: Some(1), remote: Err(anyhow::anyhow!("remote count")) };
+        let page = page_result(Ok((vec![row(1, "a.jpg")], Some(counts))), &tx).unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(matches!(rx.try_recv(), Ok(GridMsg::Counts(LibraryCounts {
+            total: Some(1), remote: Err(_)
+        }))));
+    }
 
     fn row(id: i64, name: &str) -> LibraryImage {
         LibraryImage {

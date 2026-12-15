@@ -26,6 +26,7 @@
 //!            reconciliation still resolve
 //!   19 → 20: locality + origin_device columns on images — a relay servant
 //!            holds rows whose bytes live on the master
+//!   20 → 21: local move journal and import retry receipts
 //!
 //! Steps are append-only and replay history, so a fresh database still runs
 //! V2's `image_fts` creation before V17 drops it again.
@@ -654,6 +655,19 @@ const V20_ORIGIN: &str = "
     ALTER TABLE images ADD COLUMN origin_device TEXT;
 ";
 
+// These paths are local to the device. A pending move belongs to the
+// existing image row, even when the file is temporarily at another path.
+const V21: &str = "
+    CREATE INDEX IF NOT EXISTS idx_images_raw_path ON images(raw_path);
+    CREATE TABLE IF NOT EXISTS pending_moves (
+        image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+        old_path TEXT NOT NULL,
+        old_raw TEXT,
+        new_path TEXT NOT NULL,
+        new_raw TEXT,
+        CHECK ((old_raw IS NULL) = (new_raw IS NULL))
+    );
+";
 
 // ── Migration runner ─────────────────────────────────────────────
 
@@ -832,6 +846,17 @@ pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("PRAGMA user_version = 20")?;
     }
 
+    if version < 21 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(V21)?;
+        crate::import_retry::ensure_schema(&tx)?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_import_destination ON import_receipts(destination)",
+        )?;
+        tx.execute_batch("PRAGMA user_version = 21")?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
 
@@ -968,7 +993,7 @@ mod tests {
 
         ensure_schema(conn).expect("migrate 16 → head");
 
-        assert_eq!(user_version(conn), 20);
+        assert_eq!(user_version(conn), 21);
         assert!(exists(conn, "idx_images_listing_added"));
         assert!(exists(conn, "idx_images_listing_taken"));
         // Dropping the virtual table must take its shadow tables with it.
@@ -1026,7 +1051,7 @@ mod tests {
             .query_row("SELECT guid FROM images WHERE id = 1", [], |r| r.get(0))
             .expect("guid");
         ensure_schema(conn).expect("idempotent");
-        assert_eq!(user_version(conn), 20);
+        assert_eq!(user_version(conn), 21);
         let after: String = conn
             .query_row("SELECT guid FROM images WHERE id = 1", [], |r| r.get(0))
             .expect("guid");
@@ -1037,7 +1062,7 @@ mod tests {
     fn fresh_database_lands_on_head_without_the_fts_index() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Database::open(&dir.path().join("library.db")).expect("open");
-        assert_eq!(user_version(&db.conn), 20);
+        assert_eq!(user_version(&db.conn), 21);
         assert!(exists(&db.conn, "idx_images_listing_added"));
         assert!(exists(&db.conn, "idx_images_listing_taken"));
         assert!(!exists(&db.conn, "image_fts"));
@@ -1111,8 +1136,8 @@ mod tests {
         )
         .expect("rewind to v19");
 
-        ensure_schema(conn).expect("migrate 19 → 20");
-        assert_eq!(user_version(conn), 20);
+        ensure_schema(conn).expect("migrate 19 → head");
+        assert_eq!(user_version(conn), 21);
 
         let (locality, origin): (String, Option<String>) = conn
             .query_row("SELECT locality, origin_device FROM images", [], |r| {
@@ -1136,7 +1161,33 @@ mod tests {
                 .expect("rewind");
         }
         let db = Database::open(&path).expect("reopen");
-        assert_eq!(user_version(&db.conn), 20);
+        assert_eq!(user_version(&db.conn), 21);
+    }
+
+    #[test]
+    fn v21_adds_local_recovery_tables_without_changing_library_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Database::open(&path).unwrap();
+        let photo = dir.path().join("photo.jpg");
+        db.insert_image(&photo, &[5; 32], 5).unwrap();
+        let id = db.image_id_for_path(&photo).unwrap().unwrap();
+        let device = db.device_id().to_owned();
+        db.conn.execute_batch(
+            "DROP TABLE import_receipts;
+             DROP TABLE pending_moves;
+             DROP INDEX idx_images_raw_path;
+             PRAGMA user_version = 20;",
+        ).unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn), 21);
+        assert!(exists(&db.conn, "pending_moves"));
+        assert!(exists(&db.conn, "import_receipts"));
+        assert!(exists(&db.conn, "idx_import_destination"));
+        assert_eq!(db.device_id(), device);
+        assert_eq!(db.image_id_for_path(&photo).unwrap(), Some(id));
     }
 
     #[test]

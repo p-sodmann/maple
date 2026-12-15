@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
 use crate::image_source::is_raw_format;
 
 /// Supported image file extensions.
@@ -30,28 +32,24 @@ const ALWAYS_EXCLUDED_DIRS: &[&str] = &[
 /// also covers macOS `._` resource forks at the dir level).
 /// On Windows additionally: the `FILE_ATTRIBUTE_HIDDEN` bit (0x2) is checked
 /// via `std::os::windows::fs::MetadataExt`.
-fn is_hidden_entry(entry: &std::fs::DirEntry) -> bool {
+fn is_hidden_entry(entry: &std::fs::DirEntry) -> std::io::Result<bool> {
     let name_hidden = entry
         .path()
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with('.'));
     if name_hidden {
-        return true;
+        return Ok(true);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-        if entry
-            .metadata()
-            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0)
-            .unwrap_or(false)
-        {
-            return true;
+        if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Metadata about a discovered image file.
@@ -126,7 +124,7 @@ impl ImageGroup {
 pub fn scan_images(root: &Path) -> anyhow::Result<Vec<ImageFile>> {
     anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());
     let mut results = Vec::new();
-    scan_dir_excluding(root, &[], &mut results)?;
+    Scan::Import.walk(root, &mut results, &|dir| std::fs::read_dir(dir))?;
     results.sort_by(|a, b| a.path.cmp(&b.path));
     tracing::info!("Scanned {} images in {}", results.len(), root.display());
     Ok(results)
@@ -137,7 +135,7 @@ pub fn scan_images(root: &Path) -> anyhow::Result<Vec<ImageFile>> {
 /// For each group the preferred display file is a standard format (JPG/PNG);
 /// raw files become companions.  Groups are sorted by display path.
 pub fn scan_grouped(root: &Path) -> anyhow::Result<Vec<ImageGroup>> {
-    scan_grouped_excluding(root, &[])
+    Scan::Import.grouped(root)
 }
 
 /// Like [`scan_grouped`] but skips any subdirectory whose name exactly matches
@@ -145,15 +143,13 @@ pub fn scan_grouped(root: &Path) -> anyhow::Result<Vec<ImageGroup>> {
 ///
 /// Use this when scanning a library directory that contains application-internal
 /// subdirectories (e.g. `aligned_faces`, `.thumbcache`) that should not be
-/// treated as user photos.
+/// treated as user photos. Library reconciliation needs a complete snapshot,
+/// so any unreadable folder or file metadata aborts the whole listing.
 pub fn scan_grouped_excluding(
     root: &Path,
     excluded_names: &[&str],
 ) -> anyhow::Result<Vec<ImageGroup>> {
-    let mut files = Vec::new();
-    scan_dir_excluding(root, excluded_names, &mut files)?;
-    tracing::info!("Scanned {} images in {}", files.len(), root.display());
-    Ok(group_files(files))
+    Scan::Library(excluded_names).grouped(root)
 }
 
 /// Group already-listed files the way [`scan_grouped`] groups a directory:
@@ -207,40 +203,64 @@ pub fn group_files(mut files: Vec<ImageFile>) -> Vec<ImageGroup> {
     result
 }
 
-fn scan_dir_excluding(
-    dir: &Path,
-    excluded_names: &[&str],
-    out: &mut Vec<ImageFile>,
-) -> anyhow::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!("Cannot read {}: {}", dir.display(), e);
-            return Ok(());
-        }
-    };
+enum Scan<'a> {
+    /// An import browser can still offer photos in readable folders.
+    Import,
+    /// Missing entries are treated as deleted files by reconciliation.
+    Library(&'a [&'a str]),
+}
 
-    for entry in entries {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        let path = entry.path();
+impl Scan<'_> {
+    fn grouped(&self, root: &Path) -> anyhow::Result<Vec<ImageGroup>> {
+        let mut files = Vec::new();
+        self.walk(root, &mut files, &|dir| std::fs::read_dir(dir))?;
+        tracing::info!("Scanned {} images in {}", files.len(), root.display());
+        Ok(group_files(files))
+    }
 
-        if ft.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if ALWAYS_EXCLUDED_DIRS.contains(&name)
-                || excluded_names.contains(&name)
-                || is_hidden_entry(&entry)
-            {
-                continue;
-            }
-            scan_dir_excluding(&path, excluded_names, out)?;
-        } else if ft.is_file() && is_image(&path) && !is_hidden_entry(&entry) {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(ImageFile { path, size });
+    fn metadata<T: Default>(&self, path: &Path, result: std::io::Result<T>) -> anyhow::Result<T> {
+        match self {
+            Self::Import => Ok(result.unwrap_or_default()),
+            Self::Library(_) => result.with_context(|| format!("reading metadata for {}", path.display())),
         }
     }
 
-    Ok(())
+    fn walk(
+        &self,
+        dir: &Path,
+        out: &mut Vec<ImageFile>,
+        open: &impl Fn(&Path) -> std::io::Result<std::fs::ReadDir>,
+    ) -> anyhow::Result<()> {
+        let entries = match open(dir) {
+            Err(e) if matches!(self, Self::Import) => {
+                tracing::warn!("Cannot read {}: {}", dir.display(), e);
+                return Ok(());
+            }
+            result => result.with_context(|| format!("opening directory {}", dir.display()))?,
+        };
+
+        for entry in entries {
+            let entry = entry.with_context(|| format!("listing directory {}", dir.display()))?;
+            let path = entry.path();
+            let ft = entry.file_type().with_context(|| format!("checking type of {}", path.display()))?;
+
+            if ft.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if ALWAYS_EXCLUDED_DIRS.contains(&name)
+                    || matches!(self, Self::Library(names) if names.contains(&name))
+                    || self.metadata(&path, is_hidden_entry(&entry))?
+                {
+                    continue;
+                }
+                self.walk(&path, out, open)?;
+            } else if ft.is_file() && is_image(&path) && !self.metadata(&path, is_hidden_entry(&entry))? {
+                let size = self.metadata(&path, entry.metadata().map(|m| m.len()))?;
+                out.push(ImageFile { path, size });
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Whether a scan would pick `path` up as a photo: a supported extension
@@ -322,6 +342,41 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let result = scan_images(file.path());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn unreadable_subfolder_aborts_only_the_library_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        let photo = dir.path().join("new.jpg");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(&photo, b"photo").unwrap();
+        // Inject the failure so the test works even with elevated privileges.
+        let open = |path: &Path| {
+            if path == blocked {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                fs::read_dir(path)
+            }
+        };
+        let mut files = Vec::new();
+        let error = Scan::Library(&[]).walk(dir.path(), &mut files, &open).unwrap_err();
+        assert!(error.to_string().contains("blocked"));
+
+        for scan in [Scan::Import, Scan::Library(&["blocked"])] {
+            let mut files = Vec::new();
+            scan.walk(dir.path(), &mut files, &open).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, photo);
+        }
+    }
+
+    #[test]
+    fn library_scan_does_not_invent_zero_size_on_metadata_failure() {
+        let failed = || Err::<u64, _>(std::io::ErrorKind::NotFound.into());
+        let path = Path::new("gone.jpg");
+        assert!(Scan::Library(&[]).metadata(path, failed()).is_err());
+        assert_eq!(Scan::Import.metadata(path, failed()).unwrap(), 0);
     }
 
     #[test]

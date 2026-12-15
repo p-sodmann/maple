@@ -36,7 +36,7 @@
 // are mouse-x/-y minus the pan offset.
 
 import { Theme } from "theme.slint";
-import { FlatButton } from "widgets.slint";
+import { FlatButton, RetryBanner } from "widgets.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
 // ── Exported structs ──────────────────────────────────────────────
@@ -107,6 +107,11 @@ export component DetailWindow inherits Window {
     // The collection `c` adds to, shown as a hint beside "+"; empty = none yet.
     in property <string> last-collection-name;
 
+    in property <bool> details-read-failed: false;
+    in property <bool> picker-read-failed: false;
+    in property <bool> info-read-failed: false;
+    callback retry-details;
+    callback retry-image-info;
     in property <[ImageInfoRow]> image-info-rows;
     in-out property <bool> image-info-open: false;
 
@@ -729,7 +734,11 @@ export component DetailWindow inherits Window {
                             clicked => { root.add-coll-panel-open = false; }
                         }
                     }
-                    ScrollView {
+                    if root.picker-read-failed: RetryBanner {
+                        message: "Couldn’t load collections.";
+                        retry => { root.add-to-collection(); }
+                    }
+                    if !root.picker-read-failed: ScrollView {
                         vertical-stretch: 1;
                         VerticalLayout {
                             spacing: 0;
@@ -784,6 +793,11 @@ export component DetailWindow inherits Window {
             // ── Image info popup (shown inline above chips/panels when open) ──
             // Handled as an absolute overlay below; placeholder keeps VerticalLayout
             // unaffected — actual popup is a sibling of this VerticalLayout.
+
+            if root.details-read-failed: RetryBanner {
+                message: "Couldn’t load faces and collections.";
+                retry => { root.retry-details(); }
+            }
 
             // ── Collection chips bar ──────────────────────────────
             Rectangle {
@@ -842,7 +856,7 @@ export component DetailWindow inherits Window {
                         }
                     }
 
-                    if root.collection-chips.length == 0: Text {
+                    if !root.details-read-failed && root.collection-chips.length == 0: Text {
                         text: "None";
                         color: Theme.dim-fg;
                         font-size: 12px;
@@ -939,6 +953,11 @@ export component DetailWindow inherits Window {
                     }
                     // Divider
                     Rectangle { height: 1px; background: Theme.border; }
+
+                    if root.info-read-failed: RetryBanner {
+                        message: "Couldn’t load metadata.";
+                        retry => { root.retry-image-info(); }
+                    }
 
                     // ── Scrollable key-value rows ────────────────
                     ScrollView {

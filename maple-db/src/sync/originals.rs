@@ -71,7 +71,7 @@ impl Database {
         let rows = stmt.query_map(params![limit as i64], |r| {
             Ok(MissingOriginal {
                 id: r.get(0)?,
-                hash: hash_from(r.get::<_, Vec<u8>>(1)?),
+                hash: r.get(1)?,
                 filename: r.get(2)?,
                 // The origin's *path*; only its final component is a name we
                 // can use here, and the rest describes a disk we cannot see.
@@ -100,9 +100,7 @@ impl Database {
              ORDER BY id
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
-            Ok(hash_from(r.get::<_, Vec<u8>>(0)?))
-        })?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, [u8; 32]>(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -162,7 +160,7 @@ impl Database {
                 |r| {
                     Ok(MissingOriginal {
                         id: r.get(0)?,
-                        hash: hash_from(r.get::<_, Vec<u8>>(1)?),
+                        hash: r.get(1)?,
                         filename: r.get(2)?,
                         raw_filename: r.get::<_, Option<String>>(3)?.as_deref().map(basename),
                         file_size: r.get(4)?,
@@ -269,14 +267,6 @@ impl Database {
 /// `C:\photos\a.raf` land as `a.raf` on a Linux servant.
 fn basename(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-}
-
-fn hash_from(blob: Vec<u8>) -> [u8; 32] {
-    let mut hash = [0u8; 32];
-    if blob.len() == 32 {
-        hash.copy_from_slice(&blob);
-    }
-    hash
 }
 
 #[cfg(test)]

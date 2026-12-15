@@ -3,6 +3,7 @@
 // Layout: 228 px sidebar + flexible main column.
 // The sidebar holds nav items; the main column has a 62 px top-bar and the
 // active view below it.  Navigation state lives entirely in the UI.
+import { TopBarButton, RetryBanner } from "widgets.slint";
 import { Theme } from "theme.slint";
 import { LibraryPage, LibraryGridView, ThumbItem, DateGroup } from "library.slint";
 import { ImportPage, ImportLocation } from "import.slint";
@@ -230,34 +231,6 @@ component SelectToggle inherits Rectangle {
 // ── Top-bar toggle switch ──────────────────────────────────────────
 
 // Plain header action button, styled to sit beside `TopBarToggle`.
-component TopBarButton inherits Rectangle {
-    in property <string> label;
-    // Subtle = status-like (queue indicator); otherwise an accent outline.
-    in property <bool> subtle: false;
-    callback clicked;
-
-    height: 38px;
-    border-radius: Theme.radius-btn;
-    background: ta.has-hover ? (root.subtle ? Theme.field : Theme.accent-tint) : transparent;
-    border-width: 1px;
-    border-color: root.subtle ? Theme.border : Theme.accent;
-    animate background { duration: 120ms; }
-
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        Text {
-            text: root.label;
-            color: root.subtle ? Theme.ink-2 : Theme.accent-text;
-            font-size: 13.5px;
-            font-weight: 600;
-            vertical-alignment: center;
-        }
-    }
-
-    ta := TouchArea { clicked => { root.clicked(); } }
-}
-
 component TopBarToggle inherits Rectangle {
     in property <string> label;
     in property <bool>   checked: false;
@@ -442,9 +415,13 @@ export component AppWindow inherits Window {
 
     // ── People page ───────────────────────────────────────────────
     in property <[PersonItem]> people-items;
+    in property <bool> people-read-failed: false;
     in property <int>          people-untagged-count: 0;
 
     // ── Collections page ──────────────────────────────────────────
+    in property <bool> collections-read-failed: false;
+    in property <bool> collections-thumbs-failed: false;
+    in property <int> collections-requested-id: -1;
     in property <[CollectionEntry]> collections-list:        [];
     in-out property <int>           collections-selected-id: -1;
     in property <string>            collections-sel-name:        "";
@@ -474,6 +451,8 @@ export component AppWindow inherits Window {
     // editing target without changing what the grid lists — the export
     // action must follow the listing.
     in property <int> library-collection-view-id: -1;
+    in-out property <string> export-read-error: "";
+    changed library-collection-view-id => { root.export-read-error = ""; }
     // Export queue indicator: "2 running · 5 queued", empty when idle.
     in property <string> export-queue-label: "";
 
@@ -488,12 +467,15 @@ export component AppWindow inherits Window {
     callback library-search-changed(string);
     callback library-activated(int);
     callback library-request-more(int);
+    in property <bool> library-read-failed: false;
+    callback library-retry;
     callback library-filter-cleared;
     callback toggle-select-mode;
     callback library-marquee-select(int, int, length, length, length, length, float);
     // Sidebar dot clicked while in select-mode: make that collection the
     // "editing target" — checkboxes sync to its real membership, and every
     // tap/drag from then on live-adds/removes against it.
+    in property <int> library-membership-retry-id: -1;
     callback collections-set-select-target(int);
 
     callback import-page-shown;
@@ -675,7 +657,6 @@ export component AppWindow inherits Window {
                             root.collections-set-select-target(coll.id);
                         } else {
                             root.page = Page.collections;
-                            root.collections-selected-id = coll.id;
                             root.collections-page-shown();
                             root.collections-select(coll.id);
                         }
@@ -870,7 +851,7 @@ export component AppWindow inherits Window {
                                 letter-spacing: -0.2px;
                                 vertical-alignment: center;
                             }
-                            Text {
+                            if !root.library-read-failed: Text {
                                 text: (root.library-total-count >= 0
                                     ? root.library-total-count
                                     : root.library-items.length) + " photos";
@@ -922,7 +903,7 @@ export component AppWindow inherits Window {
                                 letter-spacing: -0.2px;
                                 vertical-alignment: center;
                             }
-                            Text {
+                            if !root.people-read-failed: Text {
                                 text: root.people-items.length + " people";
                                 color: Theme.ink-3;
                                 font-size: 13px;
@@ -1101,6 +1082,20 @@ export component AppWindow inherits Window {
             }
 
             // ── Content views ────────────────────────────────────
+            if root.page == Page.library && root.library-read-failed: RetryBanner {
+                message: root.library-items.length == 0
+                    ? "Couldn’t load photos."
+                    : "Couldn’t update photos. Showing the last loaded results.";
+                retry => { root.library-retry(); }
+            }
+            if root.page == Page.library && root.library-collection-view-id >= 0 && root.export-read-error != "": RetryBanner {
+                message: root.export-read-error;
+                retry => { root.library-export-collection(); }
+            }
+            if root.page == Page.library && root.library-select-mode && root.library-membership-retry-id >= 0: RetryBanner {
+                message: "Couldn’t load collection membership. Selection is paused.";
+                retry => { root.collections-set-select-target(root.library-membership-retry-id); }
+            }
             if root.page == Page.library: LibraryPage {
                 vertical-stretch: 1;
                 items: root.library-items;
@@ -1133,7 +1128,14 @@ export component AppWindow inherits Window {
                 device-selected(id)   => { root.import-device-selected(id); }
             }
 
+            if root.page == Page.people && root.people-read-failed: RetryBanner {
+                message: root.people-items.length == 0
+                    ? "Couldn’t load people."
+                    : "Couldn’t update people. Showing the last loaded results.";
+                retry => { root.people-page-shown(); }
+            }
             if root.page == Page.people: PeoplePage {
+                read-failed: root.people-read-failed;
                 vertical-stretch: 1;
                 people: root.people-items;
                 untagged-count: root.people-untagged-count;
@@ -1143,7 +1145,21 @@ export component AppWindow inherits Window {
                 person-edit-delete(id)     => { root.people-edit-delete(id); }
             }
 
+            if root.page == Page.collections && (root.collections-read-failed || root.collections-thumbs-failed): RetryBanner {
+                message: root.collections-read-failed
+                    ? "Couldn’t load collections."
+                    : "Couldn’t load the selected collection’s photos.";
+                retry => {
+                    if (root.collections-read-failed) {
+                        root.collections-page-shown();
+                    }
+                    if (root.collections-thumbs-failed) {
+                        root.collections-select(root.collections-requested-id);
+                    }
+                }
+            }
             if root.page == Page.collections: CollectionsPage {
+                read-failed: root.collections-read-failed;
                 vertical-stretch: 1;
                 collections: root.collections-list;
                 selected-id <=> root.collections-selected-id;

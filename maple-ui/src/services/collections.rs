@@ -6,58 +6,30 @@ use std::sync::{Arc, Mutex};
 
 use slint::SharedString;
 
-use maple_db::{lock_db, SearchQuery};
+use maple_db::lock_db;
 
 use crate::transforms::hex_to_color;
 use crate::{CollectionChip, CollectionEntry};
 
-/// Load all collection chips for the add-to-collection picker in the detail
-/// window. Returns an empty Vec on DB error.
-pub fn load_all_collections(db: &Arc<Mutex<maple_db::Database>>) -> Vec<CollectionChip> {
-    lock_db(db)
-        .all_collections()
-        .unwrap_or_default()
-        .iter()
-        .map(|c| CollectionChip {
-            id: c.id as i32,
-            name: c.name.clone().into(),
-            color: hex_to_color(&c.color),
-        })
-        .collect()
-}
-
-/// Flattened collection tree for the Collections page list + sidebar.
-pub fn load_entries(db: &Arc<Mutex<maple_db::Database>>) -> Vec<CollectionEntry> {
-    let colls = lock_db(db).all_collections().unwrap_or_default();
-    flatten_tree(&colls)
-}
-
-/// Detail-panel fields for one collection: name, color, image count, and
-/// its parent's name (empty string if top-level or parent lookup fails).
-pub struct CollectionDetail {
-    pub name: String,
-    pub color: slint::Color,
-    pub image_count: i32,
-    pub parent_name: String,
-}
-
-pub fn load_collection_detail(
-    db: &Arc<Mutex<maple_db::Database>>,
-    id: i32,
-) -> Option<CollectionDetail> {
-    let g = lock_db(db);
-    let c = g.collection_by_id(id as i64).ok().flatten()?;
-    let parent_name = c
-        .parent_id
-        .and_then(|pid| g.collection_by_id(pid).ok().flatten())
-        .map(|p| p.name)
-        .unwrap_or_default();
-    Some(CollectionDetail {
-        name: c.name,
+/// Load all collection chips for the detail-window picker.
+pub fn load_all_collections(db: &Mutex<maple_db::Database>) -> anyhow::Result<Vec<CollectionChip>> {
+    let rows = lock_db(db).all_collections()?;
+    Ok(rows.iter().map(|c| CollectionChip {
+        id: c.id as i32,
+        name: c.name.clone().into(),
         color: hex_to_color(&c.color),
-        image_count: c.image_count as i32,
-        parent_name,
-    })
+    }).collect())
+}
+
+/// One query feeds the gallery, sidebar, management tree and detail labels.
+pub struct CollectionSnapshot {
+    pub entries: Vec<CollectionEntry>,
+    pub gallery: Vec<maple_db::CollectionWithRep>,
+}
+
+pub fn load_entries(db: &Mutex<maple_db::Database>) -> anyhow::Result<CollectionSnapshot> {
+    let gallery = lock_db(db).all_collections_with_representatives()?;
+    Ok(CollectionSnapshot { entries: flatten_tree(&gallery), gallery })
 }
 
 /// Create a collection; `parent_id: None` for top-level. Returns `false` on
@@ -105,9 +77,6 @@ pub fn add_image_to_collection(
     if let Err(e) = g.add_image_to_collection(collection_id, image_id) {
         tracing::warn!("add_image_to_collection {image_id} -> {collection_id}: {e}");
         return false;
-    }
-    if let Err(e) = g.update_collection_representative(collection_id) {
-        tracing::warn!("update_collection_representative {collection_id}: {e}");
     }
     true
 }
@@ -171,35 +140,24 @@ pub fn remove_image_from_collection(
         tracing::warn!("remove_image_from_collection {image_id} <- {collection_id}: {e}");
         return false;
     }
-    if let Err(e) = g.update_collection_representative(collection_id) {
-        tracing::warn!("update_collection_representative {collection_id}: {e}");
-    }
     true
 }
 
 /// Every image id currently in `collection_id`. Used to sync select-mode
 /// checkboxes to real membership when a sidebar dot becomes the "editing
 /// target" (see `grid::apply_membership`).
-pub fn member_ids(db: &Arc<Mutex<maple_db::Database>>, collection_id: i64) -> HashSet<i64> {
-    lock_db(db)
-        .search_images(&SearchQuery::default().with_collection(collection_id))
-        .map(|imgs| imgs.into_iter().map(|i| i.id).collect())
-        .unwrap_or_default()
-}
-
-/// Load every collection with its representative cover-image path (People-
-/// page equivalent for the Collections gallery).
-pub fn load_all_with_representatives(
-    db: &Arc<Mutex<maple_db::Database>>,
-) -> Vec<maple_db::CollectionWithRep> {
-    lock_db(db).all_collections_with_representatives().unwrap_or_default()
+pub fn member_ids(
+    db: &Mutex<maple_db::Database>,
+    collection_id: i64,
+) -> anyhow::Result<HashSet<i64>> {
+    lock_db(db).collection_member_ids(collection_id)
 }
 
 /// DFS-flatten the collection tree into a display list with depth info.
 ///
-/// `all_collections` returns rows sorted by name, so siblings within each
+/// `all_collections_with_representatives` returns rows sorted by name, so siblings within each
 /// parent level already arrive in alphabetical order.
-pub fn flatten_tree(colls: &[maple_db::Collection]) -> Vec<CollectionEntry> {
+fn flatten_tree(colls: &[maple_db::CollectionWithRep]) -> Vec<CollectionEntry> {
     // Map parent_id → indices of children (in the `colls` slice)
     let mut children: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut root_indices: Vec<usize> = Vec::new();
@@ -241,12 +199,13 @@ pub fn flatten_tree(colls: &[maple_db::Collection]) -> Vec<CollectionEntry> {
 mod tests {
     use super::*;
 
-    fn coll(id: i64, name: &str, parent_id: Option<i64>) -> maple_db::Collection {
-        maple_db::Collection {
+    fn coll(id: i64, name: &str, parent_id: Option<i64>) -> maple_db::CollectionWithRep {
+        maple_db::CollectionWithRep {
             id,
             name: name.into(),
             color: "#336699".into(),
-            created_at: 0,
+            image_id: None,
+            image_path: None,
             image_count: 0,
             parent_id,
         }

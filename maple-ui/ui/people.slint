@@ -15,6 +15,7 @@ export struct PersonItem {
 
 export component PeoplePage inherits Rectangle {
     in property <[PersonItem]> people;
+    in property <bool> read-failed: false;
     in property <int> untagged-count: 0;
 
     callback person-activated(int, string);
@@ -37,7 +38,7 @@ export component PeoplePage inherits Rectangle {
     property <float>  columns: Math.max(1, Math.floor((root.width - 2 * root.pad + root.gap) / root.pitch-x));
     property <float>  row-count: Math.ceil(root.people.length / root.columns);
 
-    if root.people.length == 0: VerticalLayout {
+    if root.people.length == 0 && !root.read-failed: VerticalLayout {
         alignment: center;
         spacing: 14px;
         padding: 40px;

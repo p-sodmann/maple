@@ -886,6 +886,7 @@ export component ImportWindow inherits Window {
     in property <bool> scanning: false;
     in property <int> scanned-count: 0;
     in property <bool> copying: false;
+    in property <bool> cancelling: false;
     in property <bool> copy-done: false;
     in property <bool> rotating: false;
     // What to copy for each selected group — mirrors `maple_import::CopyMode`:
@@ -937,6 +938,7 @@ export component ImportWindow inherits Window {
     callback tourney-zoom(float, float, float);
     callback tourney-reset-zoom();
     callback copy-selected;
+    callback cancel-copy;
     callback nav-prev;
     callback nav-next;
     // rotate(clockwise): true = 90° CW, false = 90° CCW.
@@ -1159,7 +1161,12 @@ export component ImportWindow inherits Window {
                         vertical-alignment: center;
                     }
 
-                    if root.in-browser: CopyModeDropdown {
+                    if root.in-browser && root.copying: FlatButton {
+                        text: "Cancel";
+                        enabled: !root.cancelling;
+                        clicked => { root.cancel-copy(); }
+                    }
+                    if root.in-browser && !root.copying: CopyModeDropdown {
                         mode: root.copy-mode;
                         mode-changed(i) => { root.copy-mode = i; }
                     }
@@ -1168,7 +1175,7 @@ export component ImportWindow inherits Window {
                         border-radius: Theme.radius-btn;
                         background: root.copy-done
                             ? Theme.success
-                            : (root.selected-count > 0 && !root.copying
+                            : (root.selected-count > 0 && !root.copying && !root.rotating
                                 ? (copy-ta.has-hover ? Theme.accent.darker(0.12) : Theme.accent)
                                 : Theme.placeholder-bg);
                         animate background { duration: 120ms; }
@@ -1179,8 +1186,8 @@ export component ImportWindow inherits Window {
                             Text {
                                 text: root.copy-done
                                     ? "Copying done"
-                                    : (root.copying ? "Copying…" : "Copy Selected");
-                                color: root.copy-done || (root.selected-count > 0 && !root.copying)
+                                    : (root.cancelling ? "Cancelling…" : root.copying ? "Copying…" : "Copy Selected");
+                                color: root.copy-done || (root.selected-count > 0 && !root.copying && !root.rotating)
                                     ? Theme.accent-fg
                                     : Theme.dim-fg;
                                 font-size: 13px;
@@ -1191,7 +1198,7 @@ export component ImportWindow inherits Window {
                         }
 
                         copy-ta := TouchArea {
-                            enabled: root.selected-count > 0 && !root.copying;
+                            enabled: root.selected-count > 0 && !root.copying && !root.rotating;
                             clicked => { root.copy-selected(); }
                         }
                     }
@@ -1496,12 +1503,12 @@ export component ImportWindow inherits Window {
                             }
                             FlatButton {
                                 text: "↺";
-                                enabled: !root.rotating;
+                                enabled: !root.rotating && !root.copying;
                                 clicked => { root.rotate(false); }
                             }
                             FlatButton {
                                 text: "↻";
-                                enabled: !root.rotating;
+                                enabled: !root.rotating && !root.copying;
                                 clicked => { root.rotate(true); }
                             }
                             // Said only while there is something to say:

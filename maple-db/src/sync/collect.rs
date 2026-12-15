@@ -52,6 +52,8 @@ impl Database {
             });
         }
 
+        // A failed decode must fail the whole window. Skipping even one row
+        // would let the peer acknowledge a revision it never received.
         let mut rows = Vec::new();
         rows.extend(self.collect_images(since, ceiling)?);
         rows.extend(self.collect_stacks(since, ceiling)?);
@@ -70,52 +72,83 @@ impl Database {
         })
     }
 
-    /// Add the mandatory parents of any child row in `rows` that the stamp
-    /// window did not already include.
-    ///
-    /// A batch has to stand on its own. A child row cannot be inserted
-    /// without its parent, and the receiver defers one it cannot resolve —
-    /// but the watermark still advances past the whole batch, so a deferred
-    /// row is never re-sent. That is silent data loss.
-    ///
-    /// It is not a rare ordering fluke either: a child's stamp is routinely
-    /// *older* than its parent's, because an identity merge re-stamps the
-    /// image while the membership pointing at it keeps its original stamp.
-    /// Whenever the two fall either side of a batch boundary, the child is
-    /// dropped. Shipping the parents unconditionally removes the possibility.
-    ///
-    /// The extra rows cost nothing on the receiving side: applying a row
-    /// whose stamp is not newer than the local copy is a no-op.
+    /// Include the targets of every link, even when a later edit moved the
+    /// target out of this window. A nullable link to an unseen target would
+    /// otherwise become NULL forever. Walk the growing list iteratively so
+    /// nested collections and image → stack → cover cycles are safe.
     fn backfill_parents(&self, rows: &mut Vec<SyncRow>) -> anyhow::Result<()> {
-        let present: HashSet<String> = rows.iter().map(|r| r.guid().to_owned()).collect();
-        let mut images: HashSet<String> = HashSet::new();
-        let mut collections: HashSet<String> = HashSet::new();
-
-        for row in rows.iter() {
-            match row {
-                SyncRow::AiDescription(r) => {
-                    images.insert(r.image_guid.clone());
+        let mut present: HashSet<_> = rows.iter().map(|r| r.guid().to_owned()).collect();
+        // The receiver reconciles by hash only when a batch contains a
+        // single image with that hash. Include one other identity if the
+        // sender has duplicates, even on one-revision pages. One indexed
+        // probe per distinct hash also covers images added by backfill.
+        let mut checked_hashes = HashSet::new();
+        let mut sibling = self.conn.prepare_cached(
+            "SELECT guid FROM images WHERE hash = ?1 AND guid IS NOT ?2 ORDER BY id LIMIT 1",
+        )?;
+        let mut index = 0;
+        while index < rows.len() {
+            let mut extra = Vec::new();
+            let mut include = |entity: Entity, guid: &str| -> anyhow::Result<()> {
+                if !present.insert(guid.to_owned()) {
+                    return Ok(());
                 }
+                let row = match entity {
+                    Entity::Image => self.image_row_by_guid(guid)?,
+                    Entity::Collection => self.collection_row_by_guid(guid)?,
+                    Entity::Stack => self.conn.query_row(
+                        "SELECT s.guid, s.rev, s.rev_dev, s.created_at, c.guid
+                         FROM stacks s LEFT JOIN images c ON c.id = s.cover_image_id
+                         WHERE s.guid = ?1", [guid], stack_row,
+                    ).optional()?,
+                    Entity::Person => self.conn.query_row(
+                        "SELECT guid, rev, rev_dev, name, created_at FROM persons WHERE guid = ?1",
+                        [guid], person_row,
+                    ).optional()?,
+                    _ => unreachable!("only link targets are requested"),
+                };
+                extra.push(row.ok_or_else(|| anyhow::anyhow!("missing {} {guid}", entity.table()))?);
+                Ok(())
+            };
+            match &rows[index] {
+                SyncRow::AiDescription(r) => include(Entity::Image, &r.image_guid)?,
                 SyncRow::FaceDetection(r) => {
-                    images.insert(r.image_guid.clone());
+                    include(Entity::Image, &r.image_guid)?;
+                    if let Some(person) = &r.person_guid {
+                        include(Entity::Person, person)?;
+                    }
                 }
                 SyncRow::CollectionImage(r) => {
-                    images.insert(r.image_guid.clone());
-                    collections.insert(r.collection_guid.clone());
+                    include(Entity::Image, &r.image_guid)?;
+                    include(Entity::Collection, &r.collection_guid)?;
                 }
-                _ => {}
+                SyncRow::Image(r) => {
+                    if checked_hashes.insert(r.hash) {
+                        let other: Option<String> = sibling
+                            .query_row(params![r.hash.as_slice(), r.guid], |row| row.get(0))
+                            .optional()?;
+                        if let Some(guid) = other {
+                            include(Entity::Image, &guid)?;
+                        }
+                    }
+                    if let Some(stack) = &r.stack_guid {
+                        include(Entity::Stack, stack)?;
+                    }
+                }
+                SyncRow::Stack(r) => {
+                    if let Some(cover) = &r.cover_image_guid {
+                        include(Entity::Image, cover)?;
+                    }
+                }
+                SyncRow::Collection(r) => {
+                    if let Some(parent) = &r.parent_guid {
+                        include(Entity::Collection, parent)?;
+                    }
+                }
+                SyncRow::Person(_) => {}
             }
-        }
-
-        for guid in images.difference(&present) {
-            if let Some(row) = self.image_row_by_guid(guid)? {
-                rows.push(row);
-            }
-        }
-        for guid in collections.difference(&present) {
-            if let Some(row) = self.collection_row_by_guid(guid)? {
-                rows.push(row);
-            }
+            rows.extend(extra);
+            index += 1;
         }
         Ok(())
     }
@@ -155,8 +188,7 @@ impl Database {
                     stamp: Stamp::new(r.get::<_, i64>(2)?, r.get::<_, String>(3)?),
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -198,13 +230,12 @@ impl Database {
                     i.width, i.height, s.guid, i.path, i.file_size, i.raw_path
              FROM images i
              LEFT JOIN stacks s ON s.id = i.stack_id
-             WHERE i.rev > ?1 AND i.rev <= ?2 AND i.guid IS NOT NULL
+             WHERE i.rev > ?1 AND i.rev <= ?2
              ORDER BY i.rev",
         )?;
         let rows = stmt
             .query_map(params![since, ceiling], image_row)?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -213,20 +244,12 @@ impl Database {
             "SELECT s.guid, s.rev, s.rev_dev, s.created_at, c.guid
              FROM stacks s
              LEFT JOIN images c ON c.id = s.cover_image_id
-             WHERE s.rev > ?1 AND s.rev <= ?2 AND s.guid IS NOT NULL
+             WHERE s.rev > ?1 AND s.rev <= ?2
              ORDER BY s.rev",
         )?;
         let rows = stmt
-            .query_map(params![since, ceiling], |r| {
-                Ok(SyncRow::Stack(StackRow {
-                    guid: r.get(0)?,
-                    stamp: Stamp::new(r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
-                    created_at: r.get(3)?,
-                    cover_image_guid: r.get(4)?,
-                }))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .query_map(params![since, ceiling], stack_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -234,20 +257,12 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT guid, rev, rev_dev, name, created_at
              FROM persons
-             WHERE rev > ?1 AND rev <= ?2 AND guid IS NOT NULL
+             WHERE rev > ?1 AND rev <= ?2
              ORDER BY rev",
         )?;
         let rows = stmt
-            .query_map(params![since, ceiling], |r| {
-                Ok(SyncRow::Person(PersonRow {
-                    guid: r.get(0)?,
-                    stamp: Stamp::new(r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
-                    name: r.get(3)?,
-                    created_at: r.get(4)?,
-                }))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .query_map(params![since, ceiling], person_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -256,24 +271,21 @@ impl Database {
             "SELECT c.guid, c.rev, c.rev_dev, c.name, c.color, c.created_at, p.guid
              FROM collections c
              LEFT JOIN collections p ON p.id = c.parent_id
-             WHERE c.rev > ?1 AND c.rev <= ?2 AND c.guid IS NOT NULL
+             WHERE c.rev > ?1 AND c.rev <= ?2
              ORDER BY c.rev",
         )?;
         let rows = stmt
             .query_map(params![since, ceiling], collection_row)?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     fn collect_ai_descriptions(&self, since: i64, ceiling: i64) -> anyhow::Result<Vec<SyncRow>> {
-        // An INNER join drops descriptions whose image has no guid; such a
-        // row cannot be addressed on the wire, and the peer would reject it.
         let mut stmt = self.conn.prepare(
             "SELECT a.guid, a.rev, a.rev_dev, i.guid, a.model_id, a.description, a.created_at
              FROM ai_descriptions a
-             JOIN images i ON i.id = a.image_id
-             WHERE a.rev > ?1 AND a.rev <= ?2 AND a.guid IS NOT NULL AND i.guid IS NOT NULL
+             LEFT JOIN images i ON i.id = a.image_id
+             WHERE a.rev > ?1 AND a.rev <= ?2
              ORDER BY a.rev",
         )?;
         let rows = stmt
@@ -287,8 +299,7 @@ impl Database {
                     created_at: r.get(6)?,
                 }))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -298,9 +309,9 @@ impl Database {
                     f.bbox_x1, f.bbox_y1, f.bbox_x2, f.bbox_y2,
                     f.embedding, f.confidence, f.skipped, p.guid
              FROM face_detections f
-             JOIN images i ON i.id = f.image_id
+             LEFT JOIN images i ON i.id = f.image_id
              LEFT JOIN persons p ON p.id = f.person_id
-             WHERE f.rev > ?1 AND f.rev <= ?2 AND f.guid IS NOT NULL AND i.guid IS NOT NULL
+             WHERE f.rev > ?1 AND f.rev <= ?2
              ORDER BY f.rev",
         )?;
         let rows = stmt
@@ -316,8 +327,7 @@ impl Database {
                     person_guid: r.get(11)?,
                 }))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -325,10 +335,9 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT ci.guid, ci.rev, ci.rev_dev, c.guid, i.guid, ci.added_at
              FROM collection_images ci
-             JOIN collections c ON c.id = ci.collection_id
-             JOIN images i      ON i.id = ci.image_id
-             WHERE ci.rev > ?1 AND ci.rev <= ?2 AND ci.guid IS NOT NULL
-               AND c.guid IS NOT NULL AND i.guid IS NOT NULL
+             LEFT JOIN collections c ON c.id = ci.collection_id
+             LEFT JOIN images i      ON i.id = ci.image_id
+             WHERE ci.rev > ?1 AND ci.rev <= ?2
              ORDER BY ci.rev",
         )?;
         let rows = stmt
@@ -341,8 +350,7 @@ impl Database {
                     added_at: r.get(5)?,
                 }))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -361,15 +369,16 @@ impl Database {
                     r.get::<_, String>(3)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .filter_map(|(guid, table, rev, rev_dev)| {
-                Some(Tombstone {
+            .map(|row| {
+                let (guid, table, rev, rev_dev) = row?;
+                Ok(Tombstone {
                     guid,
-                    entity: Entity::from_table(&table)?,
+                    entity: Entity::from_table(&table)
+                        .ok_or_else(|| anyhow::anyhow!("unknown tombstone entity {table:?}"))?,
                     stamp: Stamp::new(rev, rev_dev),
                 })
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(rows)
     }
 }
@@ -379,15 +388,10 @@ impl Database {
 /// Shared by the stamp-window query and the parent backfill so the two can
 /// never drift into selecting different columns.
 fn image_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
-    let hash_blob: Vec<u8> = r.get(3)?;
-    let mut hash = [0u8; 32];
-    if hash_blob.len() == 32 {
-        hash.copy_from_slice(&hash_blob);
-    }
     Ok(SyncRow::Image(ImageRow {
         guid: r.get(0)?,
         stamp: Stamp::new(r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
-        hash,
+        hash: r.get(3)?,
         orientation: r.get(4)?,
         taken_at: r.get(5)?,
         make: r.get(6)?,
@@ -405,7 +409,24 @@ fn image_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
     }))
 }
 
-/// Map one `collections` row (joined to its parent) into a [`SyncRow`].
+fn stack_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
+    Ok(SyncRow::Stack(StackRow {
+        guid: r.get(0)?,
+        stamp: Stamp::new(r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
+        created_at: r.get(3)?,
+        cover_image_guid: r.get(4)?,
+    }))
+}
+
+fn person_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
+    Ok(SyncRow::Person(PersonRow {
+        guid: r.get(0)?,
+        stamp: Stamp::new(r.get::<_, i64>(1)?, r.get::<_, String>(2)?),
+        name: r.get(3)?,
+        created_at: r.get(4)?,
+    }))
+}
+
 fn collection_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
     Ok(SyncRow::Collection(CollectionRow {
         guid: r.get(0)?,
@@ -419,7 +440,7 @@ fn collection_row(r: &Row<'_>) -> rusqlite::Result<SyncRow> {
 
 /// Every table carrying a `rev`, including tombstones — the inputs to the
 /// batch-boundary calculation.
-const SOURCES: &[&str] = &[
+pub(crate) const SOURCES: &[&str] = &[
     "images",
     "ai_descriptions",
     "persons",
@@ -430,3 +451,65 @@ const SOURCES: &[&str] = &[
     "sync_tombstones",
     "sync_guid_aliases",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn narrow_pages_keep_distinct_paths_with_identical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = Database::open(&dir.path().join("a.db")).unwrap();
+        let receiver = Database::open(&dir.path().join("b.db")).unwrap();
+        for path in ["a.jpg", "b.jpg", "c.jpg"] {
+            sender.insert_image(Path::new(path), &[7; 32], 10).unwrap();
+        }
+        let mut since = 0;
+        for _ in 0..3 {
+            let page = sender.collect_changes(since, 1).unwrap();
+            assert!(page.next_rev > since);
+            assert_eq!(page.rows.len(), 2, "one sibling suffices");
+            assert_eq!(receiver.apply_batch(&page).unwrap().unified, 0);
+            since = page.next_rev;
+        }
+        assert!(sender.collect_changes(since, 1).unwrap().is_empty());
+        let echo = receiver.collect_changes(0, 100).unwrap();
+        assert!(echo.aliases.is_empty());
+        assert_eq!(echo.rows.len(), 3);
+        sender.apply_batch(&echo).unwrap();
+        for path in ["a.jpg", "b.jpg", "c.jpg"] {
+            assert!(sender.image_id_for_path(Path::new(path)).unwrap().is_some());
+            assert!(
+                receiver
+                    .image_id_for_path(Path::new(path))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn backfilled_image_carries_duplicate_evidence_and_only_its_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let first = Path::new("a.jpg");
+        db.insert_image(first, &[7; 32], 10).unwrap();
+        db.insert_image(Path::new("b.jpg"), &[7; 32], 10).unwrap();
+        db.insert_image(Path::new("unrelated.jpg"), &[8; 32], 10)
+            .unwrap();
+        let id = db.image_id_for_path(first).unwrap().unwrap();
+        let since = db.collect_changes(0, 100).unwrap().next_rev;
+        db.insert_ai_description(id, "test", "example").unwrap();
+
+        let page = db.collect_changes(since, 1).unwrap();
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(
+            page.rows
+                .iter()
+                .filter(|row| { matches!(row, SyncRow::Image(image) if image.hash == [7; 32]) })
+                .count(),
+            2
+        );
+    }
+}

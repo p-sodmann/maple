@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use anyhow::Context;
 use maple_export::enhance_env::{EnhanceEnv, Readiness};
 use maple_export::naming::{render_stem, TOKENS};
 use maple_export::preflight::{check_destination, source_status, Unavailable};
@@ -23,6 +24,19 @@ use maple_export::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{ExportSetupWindow, Notice, ScopeOption};
+
+/// Both reads run under the caller's library lock. Only a successful
+/// listing may reach the setup window's empty-collection preflight.
+pub(crate) fn collection_snapshot(
+    lookup: anyhow::Result<Option<maple_db::Collection>>,
+    list: impl FnOnce() -> anyhow::Result<Vec<maple_db::LibraryImage>>,
+) -> anyhow::Result<(String, Vec<maple_db::LibraryImage>)> {
+    let collection = lookup
+        .context("Couldn’t read this collection for export.")?
+        .context("This collection no longer exists. Choose another collection to export.")?;
+    let members = list().context("Couldn’t read this collection’s photos for export.")?;
+    Ok((collection.name, members))
+}
 
 /// Everything the Library knows when the user asks to export.
 pub(crate) struct SetupInput {
@@ -487,6 +501,33 @@ fn push(win: &ExportSetupWindow, st: &SetupState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_unreadable_collection_stops_before_listing() {
+        let missing = collection_snapshot(Ok(None), || panic!("collection disappeared")).unwrap_err();
+        let failure = collection_snapshot(Err(anyhow::anyhow!("database unavailable")), || {
+            panic!("collection lookup failed")
+        }).unwrap_err();
+        assert!(missing.to_string().contains("no longer exists"));
+        assert!(failure.to_string().contains("Couldn’t read"));
+        assert_eq!(failure.root_cause().to_string(), "database unavailable");
+    }
+
+    #[test]
+    fn failed_listing_can_be_retried_and_empty_is_a_valid_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = maple_db::Database::open(&dir.path().join("library.db")).unwrap();
+        let id = db.create_collection("Walk", "#3584e4", None).unwrap();
+        let failure = collection_snapshot(db.collection_by_id(id), || {
+            anyhow::bail!("unreadable member")
+        }).unwrap_err();
+        assert_eq!(failure.root_cause().to_string(), "unreadable member");
+        let (name, members) = collection_snapshot(db.collection_by_id(id), || {
+            db.collection_export_members(id, maple_db::SearchOrder::AddedDesc, false)
+        }).unwrap();
+        assert_eq!(name, "Walk");
+        assert!(members.is_empty());
+    }
 
     fn state(n: usize, dir: &Path) -> SetupState {
         let sources: Vec<SourceRef> = (0..n)

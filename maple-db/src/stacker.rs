@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use maple_state::StackSettings;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{lock_db, Database};
 
@@ -39,6 +39,14 @@ pub fn update_stacks(
     if n < 2 {
         return Ok(0);
     }
+
+    // Both chunks_exact and the dot product would otherwise silently use
+    // just the common prefix of truncated or incompatible embeddings.
+    let bytes = rows[0].1.len();
+    anyhow::ensure!(
+        bytes > 0 && bytes % 4 == 0 && rows.iter().all(|(_, blob, _)| blob.len() == bytes),
+        "invalid embedding dimensions for {algorithm}"
+    );
 
     let new_set: HashSet<i64> = new_ids.iter().copied().collect();
 
@@ -100,35 +108,11 @@ pub fn update_stacks(
             continue;
         }
 
-        // Collect distinct existing stack ids in this component (order stable).
-        let existing_stack_ids: Vec<i64> = {
-            let mut seen = HashSet::new();
-            members
-                .iter()
-                .filter_map(|&i| rows[i].2)
-                .filter(|sid| seen.insert(*sid))
-                .collect()
-        };
-
-        // Canonical stack: reuse the first existing one, or create a fresh one.
-        let canonical = if let Some(&sid) = existing_stack_ids.first() {
-            sid
-        } else {
-            let sid = lock_db(db).create_stack()?;
+        let component: Vec<_> = members.iter().map(|&i| &rows[i]).collect();
+        let created = lock_db(db).apply_stack_component(algorithm, &component)?;
+        if let Some(sid) = created {
             stacks_created += 1;
             info!(stack_id = sid, size = members.len(), "created stack");
-            sid
-        };
-
-        // Assign every member of the component to the canonical stack.
-        let guard = lock_db(db);
-        for &idx in members {
-            let (image_id, _, current_sid) = &rows[idx];
-            if *current_sid != Some(canonical) {
-                if let Err(e) = guard.set_image_stack(*image_id, Some(canonical)) {
-                    warn!("Stacker: failed to assign image {image_id} to stack {canonical}: {e}");
-                }
-            }
         }
     }
 
@@ -274,6 +258,81 @@ mod tests {
             .into_iter()
             .find(|(img_id, _, _)| *img_id == id)
             .and_then(|(_, _, sid)| sid)
+    }
+
+    #[test]
+    fn failed_assignment_rolls_back_the_whole_new_stack() {
+        let (_dir, db) = tmp_db();
+        let a = seed(&db, "/photos/a.jpg", [1.0, 0.0]);
+        let b = seed(&db, "/photos/b.jpg", [1.0, 0.0]);
+        let before = lock_db(&db).collect_changes(0, 100).unwrap().next_rev;
+        lock_db(&db)
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_second BEFORE UPDATE OF stack_id ON images
+             WHEN EXISTS (SELECT 1 FROM images WHERE stack_id = NEW.stack_id)
+             BEGIN SELECT RAISE(ABORT, 'assignment failed'); END;",
+            )
+            .unwrap();
+
+        assert!(update_stacks(&db, ALG, &[a, b], &settings()).is_err());
+        assert_eq!(stack_of(&db, a), None);
+        assert_eq!(stack_of(&db, b), None);
+        assert!(lock_db(&db).collect_changes(before, 1).unwrap().is_empty());
+
+        lock_db(&db)
+            .conn
+            .execute_batch("DROP TRIGGER fail_second")
+            .unwrap();
+        assert_eq!(update_stacks(&db, ALG, &[a, b], &settings()).unwrap(), 1);
+        let sid = stack_of(&db, a).unwrap();
+        let guard = lock_db(&db);
+        let members = guard.images_in_stack(sid).unwrap();
+        assert_eq!(members.iter().map(|m| m.id).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(guard.collect_changes(before, 1).unwrap().rows.len(), 3);
+    }
+
+    #[test]
+    fn a_changed_existing_member_invalidates_the_component() {
+        let (_dir, db) = tmp_db();
+        let a = seed(&db, "/photos/a.jpg", [1.0, 0.0]);
+        let b = seed(&db, "/photos/b.jpg", [1.0, 0.0]);
+        update_stacks(&db, ALG, &[a, b], &settings()).unwrap();
+        let original = stack_of(&db, a);
+        let c = seed(&db, "/photos/c.jpg", [1.0, 0.0]);
+        {
+            let guard = lock_db(&db);
+            let snapshot = guard.images_with_hash_and_stack(ALG).unwrap();
+            let members: Vec<_> = snapshot.iter().collect();
+            guard.set_image_stack(a, None).unwrap();
+            assert!(guard.apply_stack_component(ALG, &members).is_err());
+        }
+        assert_eq!(stack_of(&db, a), None);
+        assert_eq!(stack_of(&db, b), original);
+        assert_eq!(stack_of(&db, c), None);
+    }
+
+    #[test]
+    fn unreadable_hash_aborts_comparison_before_grouping_other_images() {
+        let (_dir, db) = tmp_db();
+        let a = seed(&db, "/photos/a.jpg", [1.0, 0.0]);
+        let b = seed(&db, "/photos/b.jpg", [1.0, 0.0]);
+        let c = seed(&db, "/photos/c.jpg", [1.0, 0.0]);
+        lock_db(&db)
+            .conn
+            .execute(
+                "UPDATE image_hashes SET hash_blob = 'invalid' WHERE image_id = ?1",
+                [c],
+            )
+            .unwrap();
+        assert!(update_stacks(&db, ALG, &[a, b], &settings()).is_err());
+        lock_db(&db)
+            .insert_image_hash(c, ALG, &1f32.to_le_bytes())
+            .unwrap();
+        assert!(update_stacks(&db, ALG, &[a, b], &settings()).is_err());
+        let guard = lock_db(&db);
+        assert!(guard.image_by_id(a).unwrap().unwrap().stack_id.is_none());
+        assert!(guard.image_by_id(b).unwrap().unwrap().stack_id.is_none());
     }
 
     #[test]

@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint::{Model, ModelRc, VecModel};
 use std::rc::Rc;
 
 use crate::rep_crop::{self, CropCache};
@@ -39,13 +39,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
     window.on_people_page_shown({
         let people = people.clone();
         let w = ctx.window.clone();
-        move || {
-            let w2 = w.clone();
-            if let Some(win) = w.upgrade() {
-                win.set_people_untagged_count(people.untagged_count() as i32);
-            }
-            people.load(w2);
-        }
+        move || people.load(w.clone())
     });
 
     window.on_people_person_activated({
@@ -61,6 +55,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
             if let Some(win) = w.upgrade() {
                 win.set_library_filter_name(name);
                 win.set_library_active_collection_id(-1);
+                win.set_library_membership_retry_id(-1);
                 win.set_library_collection_view_id(-1);
                 win.set_page(crate::Page::Library);
             }
@@ -74,9 +69,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         move |person_id, name| {
             let Some(name) = trimmed_name(&name) else { return };
             services::faces::rename_person(&db, person_id as i64, &name);
-            if let Some(win) = w.upgrade() {
-                people.load(win.as_weak());
-            }
+            people.load(w.clone());
         }
     });
 
@@ -87,10 +80,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         let w = ctx.window.clone();
         move |person_id| {
             services::faces::delete_person(&db, &cache, person_id as i64);
-            if let Some(win) = w.upgrade() {
-                win.set_people_untagged_count(people.untagged_count() as i32);
-                people.load(win.as_weak());
-            }
+            people.load(w.clone());
         }
     });
 
@@ -100,12 +90,7 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         let w = ctx.window.clone();
         move || {
             face_tag::open(db.clone());
-            // Refresh untagged count after the wizard is closed (best-effort;
-            // the window fires this callback synchronously, so the count
-            // updates when the user returns to the People page).
-            if let Some(win) = w.upgrade() {
-                win.set_people_untagged_count(people.untagged_count() as i32);
-            }
+            people.load(w.clone());
         }
     });
 }
@@ -132,7 +117,16 @@ impl PeoplePage {
     ///
     /// Must be called from the Slint event-loop thread.
     pub fn load(&self, window: slint::Weak<AppWindow>) {
-        let persons = people_service::load_all_persons(&self.db);
+        let Some(win) = window.upgrade() else { return };
+        let snapshot = match people_service::load_people(&self.db) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                tracing::warn!("Failed to refresh People: {err:#}");
+                win.set_people_read_failed(true);
+                return;
+            }
+        };
+        let persons = snapshot.persons;
 
         // Build placeholder items, filling in any already-cached crops
         // synchronously so revisiting the page doesn't flash blank tiles.
@@ -162,10 +156,9 @@ impl PeoplePage {
             })
             .collect();
 
-        if let Some(w) = window.upgrade() {
-            let model = ModelRc::from(Rc::new(VecModel::from(items)));
-            w.set_people_items(model);
-        }
+        win.set_people_items(ModelRc::from(Rc::new(VecModel::from(items))));
+        win.set_people_untagged_count(snapshot.untagged_count as i32);
+        win.set_people_read_failed(false);
 
         // Spawn one thread per person whose representative crop isn't
         // already cached. The thread produces raw RGB pixels (Send), then
@@ -223,9 +216,5 @@ impl PeoplePage {
                 });
             });
         }
-    }
-
-    pub fn untagged_count(&self) -> usize {
-        people_service::load_untagged_face_count(&self.db)
     }
 }

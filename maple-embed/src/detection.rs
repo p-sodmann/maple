@@ -22,12 +22,12 @@ use maple_import::decode_image;
 use ndarray::{Array3, ArrayView2, ArrayView4};
 use tracing::{debug, info, warn};
 
-use super::{
+use crate::{
     device::ModelDevice,
     embedding::EmbeddingModel,
     session::OnnxSession,
 };
-use crate::face_detector::DetectedFace;
+use crate::DetectedFace;
 
 // ── Trait ──────────────────────────────────────────────────────────────────────
 

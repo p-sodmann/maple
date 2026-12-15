@@ -41,7 +41,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
     let records: Arc<Mutex<Vec<maple_db::LibraryImage>>> = Arc::new(Mutex::new(Vec::new()));
 
     // Populate sidebar + gallery immediately (so dots/cards show even before navigating).
-    reload(window, db);
     load_gallery(window, db, cache, thumb_quality, crop_cache);
 
     window.on_collections_page_shown({
@@ -51,7 +50,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         let w = ctx.window.clone();
         move || {
             if let Some(win) = w.upgrade() {
-                reload(&win, &db);
                 load_gallery(&win, &db, &cache, thumb_quality, &crop_cache);
             }
         }
@@ -72,6 +70,10 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
                 win.set_library_active_collection_id(collection_id);
                 win.set_library_collection_view_id(collection_id);
                 win.set_page(crate::Page::Library);
+                win.set_library_membership_retry_id(-1);
+                if win.get_library_select_mode() {
+                    win.invoke_collections_set_select_target(collection_id);
+                }
             }
         }
     });
@@ -87,7 +89,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
             collections::rename_collection(&db, id as i64, &name);
             collections::set_collection_color(&db, id as i64, &hex);
             if let Some(win) = w.upgrade() {
-                reload_keep_sel(&win, &db);
                 load_gallery(&win, &db, &cache, thumb_quality, &crop_cache);
             }
         }
@@ -101,8 +102,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         move |id| {
             collections::delete_collection(&db, &cache, id as i64);
             if let Some(win) = w.upgrade() {
-                reload(&win, &db);
-                clear_detail(&win);
                 load_gallery(&win, &db, &cache, thumb_quality, &crop_cache);
             }
         }
@@ -115,9 +114,8 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         let w = ctx.window.clone();
         move |id| {
             if let Some(win) = w.upgrade() {
-                // Clear old thumbs immediately; push fresh detail.
-                win.set_collections_thumbs(ModelRc::default());
-                push_detail(&win, &db, id);
+                // Keep the last working selection until the new query succeeds.
+                win.set_collections_requested_id(id);
             }
             load_thumbs(
                 id,
@@ -156,7 +154,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
             let hex = color_to_hex(color);
             collections::create_collection(&db, &name, &hex, optional_id(parent_id));
             if let Some(win) = w.upgrade() {
-                reload(&win, &db);
                 load_gallery(&win, &db, &cache, thumb_quality, &crop_cache);
             }
         }
@@ -170,8 +167,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
         move |id| {
             collections::delete_collection(&db, &cache, id as i64);
             if let Some(win) = w.upgrade() {
-                reload(&win, &db);
-                clear_detail(&win);
                 load_gallery(&win, &db, &cache, thumb_quality, &crop_cache);
             }
         }
@@ -186,7 +181,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
             let Some(name) = trimmed_name(&name) else { return };
             collections::rename_collection(&db, id as i64, &name);
             if let Some(win) = w.upgrade() {
-                reload_keep_sel(&win, &db);
                 load_gallery(&win, &db, &cache, thumb_quality, &crop_cache);
             }
         }
@@ -194,26 +188,6 @@ pub fn wire(window: &AppWindow, ctx: &AppCtx) {
 }
 
 // ── Public API ────────────────────────────────────────────────────
-
-/// Reload all collections from DB, push to `collections-list` and
-/// `sidebar-collections`, clear the detail panel.
-pub fn reload(window: &AppWindow, db: &Arc<Mutex<maple_db::Database>>) {
-    let entries = load_entries(db);
-    window.set_collections_list(make_model(entries.clone()));
-    window.set_sidebar_collections(make_model(entries));
-}
-
-/// Reload collections and keep the detail panel for the currently-selected id.
-pub fn reload_keep_sel(window: &AppWindow, db: &Arc<Mutex<maple_db::Database>>) {
-    let entries = load_entries(db);
-    window.set_collections_list(make_model(entries.clone()));
-    window.set_sidebar_collections(make_model(entries));
-    // Re-push sel-* for the selected id so the count stays fresh.
-    let sel_id = window.get_collections_selected_id();
-    if sel_id >= 0 {
-        push_detail(window, db, sel_id);
-    }
-}
 
 /// Reload the gallery grid (People-page-style cards with a computed cover
 /// image) and kick off async cover renders for any collection whose cover
@@ -229,7 +203,23 @@ pub fn load_gallery(
     quality: u8,
     crop_cache: &CropCache,
 ) {
-    let colls = collections::load_all_with_representatives(db);
+    let snapshot = match load_entries(db) {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            tracing::warn!("Failed to refresh collections: {err:#}");
+            window.set_collections_read_failed(true);
+            return;
+        }
+    };
+    window.set_collections_read_failed(false);
+    let list = make_model(snapshot.entries);
+    window.set_collections_list(list.clone());
+    window.set_sidebar_collections(list);
+    let selected = window.get_collections_selected_id();
+    if selected >= 0 {
+        push_detail(window, selected);
+    }
+    let colls = snapshot.gallery;
 
     let items: Vec<CollectionGalleryItem> = colls
         .iter()
@@ -274,7 +264,7 @@ pub fn load_gallery(
         let crop_cache = crop_cache.clone();
         let cache = cache.clone();
         std::thread::spawn(move || {
-            let redb_cached = cache.get_cover(coll_id);
+            let redb_cached = cache.get_cover(coll_id, image_id);
             let cache_for_store = cache.clone();
             let Ok(pixels) = rep_crop::extract_and_cache(
                 &path,
@@ -283,7 +273,7 @@ pub fn load_gallery(
                 quality,
                 redb_cached,
                 |webp| {
-                    if let Err(e) = cache_for_store.insert_cover(coll_id, webp) {
+                    if let Err(e) = cache_for_store.insert_cover(coll_id, image_id, webp) {
                         tracing::warn!("insert_cover {coll_id}: {e}");
                     }
                 },
@@ -308,14 +298,21 @@ pub fn load_gallery(
     }
 }
 
-/// Push detail properties for one collection (no thumbnail load).
-pub fn push_detail(window: &AppWindow, db: &Arc<Mutex<maple_db::Database>>, id: i32) {
-    if let Some(d) = collections::load_collection_detail(db, id) {
-        window.set_collections_sel_name(SharedString::from(d.name));
-        window.set_collections_sel_color(d.color);
-        window.set_collections_sel_count(d.image_count);
-        window.set_collections_sel_parent_name(SharedString::from(d.parent_name));
-    }
+/// Read labels and counts from the exact list the user sees, including
+/// the parent name. A removed selection is no longer actionable.
+fn push_detail(window: &AppWindow, id: i32) -> bool {
+    let list = window.get_collections_list();
+    let Some(entry) = list.iter().find(|c| c.id == id) else {
+        clear_detail(window);
+        return false;
+    };
+    let parent = list.iter().find(|c| c.id == entry.parent_id);
+    window.set_collections_selected_id(id);
+    window.set_collections_sel_name(entry.name);
+    window.set_collections_sel_color(entry.color);
+    window.set_collections_sel_count(entry.image_count);
+    window.set_collections_sel_parent_name(parent.map(|c| c.name).unwrap_or_default());
+    true
 }
 
 /// Clear detail panel (after delete or deselect).
@@ -344,9 +341,19 @@ pub fn load_thumbs(
     records_out: Arc<Mutex<Vec<maple_db::LibraryImage>>>,
 ) {
     std::thread::spawn(move || {
-        let images = maple_db::lock_db(&db)
-            .search_images(&SearchQuery::default().with_collection(id as i64).with_limit(12))
-            .unwrap_or_default();
+        let query = SearchQuery::default().with_collection(id as i64).with_limit(12);
+        let images = match maple_db::lock_db(&db).search_images(&query) {
+            Ok(images) => images,
+            Err(err) => {
+                tracing::warn!("Failed to load photos for collection {id}: {err:#}");
+                let _ = weak.upgrade_in_event_loop(move |win| {
+                    if win.get_collections_requested_id() == id {
+                        win.set_collections_thumbs_failed(true);
+                    }
+                });
+                return;
+            }
+        };
 
         // Produce Send-safe raw RGB tuples. slint::Image is built on the
         // main thread inside upgrade_in_event_loop below.
@@ -364,6 +371,13 @@ pub fn load_thumbs(
             .collect();
 
         let _ = weak.upgrade_in_event_loop(move |win| {
+            if win.get_collections_requested_id() != id {
+                return;
+            }
+            win.set_collections_thumbs_failed(false);
+            if !push_detail(&win, id) {
+                return;
+            }
             // Store records so the open-image callback can pass them to the detail viewer.
             if let Ok(mut guard) = records_out.lock() {
                 *guard = images;

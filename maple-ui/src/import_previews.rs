@@ -74,10 +74,11 @@ fn preview_photo(
     photo: &PhotoRef,
     budget: Duration,
     reader: &Mutex<()>,
+    limit: &maple_import::StallLimit,
 ) -> Option<(Vec<u8>, bool)> {
     let read = |path: &PathBuf| {
         let _turn = reader.lock();
-        crate::import::read_preview_bytes(path, budget)
+        crate::import::read_preview_bytes(path, budget, limit)
     };
 
     if let Some(bytes) = read(&photo.display) {
@@ -145,6 +146,7 @@ impl PreviewService {
     pub fn start(
         photos: Arc<Vec<PhotoRef>>,
         budget: Duration,
+        limit: maple_import::StallLimit,
         workers: usize,
         tx: mpsc::Sender<PreviewMsg>,
     ) -> Self {
@@ -167,6 +169,7 @@ impl PreviewService {
                 let stopping = stopping.clone();
                 let photos = photos.clone();
                 let reader = reader.clone();
+                let limit = limit.clone();
                 let tx = tx.clone();
                 std::thread::spawn(move || while let Some(index) = next_index(&queue) {
                     if stopping.load(Ordering::Relaxed) {
@@ -174,7 +177,7 @@ impl PreviewService {
                     }
                     let Some(photo) = photos.get(index) else { continue };
 
-                    let msg = match preview_photo(photo, budget, &reader) {
+                    let msg = match preview_photo(photo, budget, &reader, &limit) {
                         Some((webp, from_companion)) => {
                             PreviewMsg::Ready { index, webp, from_companion }
                         }
@@ -394,7 +397,12 @@ mod tests {
     fn preview(display: PathBuf, companions: Vec<PathBuf>) -> Option<(Vec<u8>, u32, u32, bool)> {
         let photo = PhotoRef { display, companions };
         let (webp, from_companion) =
-            preview_photo(&photo, Duration::from_secs(5), &Mutex::new(()))?;
+            preview_photo(
+                &photo,
+                Duration::from_secs(5),
+                &Mutex::new(()),
+                &maple_import::StallLimit::new(4),
+            )?;
         let frame = maple_import::preview::decode(&webp).expect("canonical preview must decode");
         let (w, h) = frame.dimensions();
         Some((frame.into_raw(), w, h, from_companion))
@@ -463,7 +471,13 @@ mod tests {
             .collect();
 
         let (tx, rx) = mpsc::channel();
-        let service = PreviewService::start(Arc::new(photos), Duration::from_secs(5), 2, tx);
+        let service = PreviewService::start(
+            Arc::new(photos),
+            Duration::from_secs(5),
+            maple_import::StallLimit::new(4),
+            2,
+            tx,
+        );
         service.want([3, 4, 5], 4);
 
         let mut decoded = HashSet::new();
@@ -494,6 +508,7 @@ mod tests {
         let service = PreviewService::start(
             Arc::new(vec![PhotoRef { display: jpg, companions: vec![] }]),
             Duration::from_secs(5),
+            maple_import::StallLimit::new(4),
             1,
             tx,
         );

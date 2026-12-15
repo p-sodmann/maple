@@ -28,7 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use ndarray::{Array2, ArrayView3};
 use tokenizers::Tokenizer;
 
-use super::{
+use crate::{
     device::ModelDevice,
     preprocessor::{Preprocessor, PreprocessStep},
     session::OnnxSession,

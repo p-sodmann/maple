@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 use maple_state::DetectorKind;
 
-use super::{
+use crate::{
     detection::{DetectionModel, OnnxFaceDetector},
     device::ModelDevice,
     embedding::{EmbeddingModel, OnnxFaceEmbedder, OnnxTextEmbedder, TextEmbeddingModel},

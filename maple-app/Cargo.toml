@@ -1,0 +1,19 @@
+[package]
+name = "maple-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+maple-db = { path = "../maple-db", default-features = false }
+maple-import = { path = "../maple-import" }
+maple-state = { path = "../maple-state" }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = ["cpu"]
+cpu = ["maple-db/cpu"]
+gpu = ["maple-db/gpu"]
