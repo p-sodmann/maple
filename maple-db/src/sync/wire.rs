@@ -10,7 +10,9 @@
 //!   `filename`, `locality` and `origin_device` describe one machine's disk.
 //!   A photo missing from the laptop is still present on the workstation, and
 //!   replicating `'missing'` would let whichever device holds fewer originals
-//!   blank out the other's library. `locality` is the same rule sharpened:
+//!   blank out the other's library. What a peer *can* use is each device's
+//!   own account of its copy, which travels as [`HoldingRow`]. `locality` is
+//!   the same rule sharpened:
 //!   the same photo is `local` on the master and `remote` on a relay servant,
 //!   so shipping it would have each device tell the other its own files are
 //!   somewhere else.
@@ -66,6 +68,7 @@ pub enum Entity {
     Collection,
     CollectionImage,
     Stack,
+    ImageHolding,
 }
 
 impl Entity {
@@ -79,6 +82,7 @@ impl Entity {
             Entity::Collection => "collections",
             Entity::CollectionImage => "collection_images",
             Entity::Stack => "stacks",
+            Entity::ImageHolding => "image_holdings",
         }
     }
 
@@ -91,6 +95,7 @@ impl Entity {
             "collections" => Entity::Collection,
             "collection_images" => Entity::CollectionImage,
             "stacks" => Entity::Stack,
+            "image_holdings" => Entity::ImageHolding,
             _ => return None,
         })
     }
@@ -150,6 +155,12 @@ pub struct ImageRow {
     /// device that never sent one means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_raw_path: Option<String>,
+    /// BLAKE3 of the companion raw file, once some device holding it has
+    /// hashed it. Unlike the advisory fields above it describes content, so a
+    /// newer row carrying `None` never erases a known value
+    /// (see `apply::update_row`).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex_hash")]
+    pub raw_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,7 +232,52 @@ pub struct StackRow {
     pub cover_image_guid: Option<String>,
 }
 
+/// Whether one device holds the file for one photo.
+///
+/// Written only by the device it names, so two devices never edit the same
+/// row. `state` is that device's own `images.status`; see V22 in `schema.rs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HoldingRow {
+    pub guid: String,
+    #[serde(flatten)]
+    pub stamp: Stamp,
+    pub image_guid: String,
+    pub device_id: String,
+    pub state: HoldingState,
+    /// Seconds since the epoch at which the device last saw `state` change.
+    pub changed_at: i64,
+}
+
+/// What a device knows about its own copy of a photo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldingState {
+    Present,
+    Missing,
+}
+
+impl HoldingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HoldingState::Present => "present",
+            HoldingState::Missing => "missing",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "present" => Some(HoldingState::Present),
+            "missing" => Some(HoldingState::Missing),
+            _ => None,
+        }
+    }
+}
+
 /// One replicated row of any kind.
+///
+/// Image rows are the large variant. Boxing them would buy nothing: rows are
+/// built once per batch and serialized, never stored in bulk by value.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entity", rename_all = "snake_case")]
 pub enum SyncRow {
@@ -232,6 +288,7 @@ pub enum SyncRow {
     Collection(CollectionRow),
     CollectionImage(CollectionImageRow),
     Stack(StackRow),
+    ImageHolding(HoldingRow),
 }
 
 impl SyncRow {
@@ -244,6 +301,7 @@ impl SyncRow {
             SyncRow::Collection(r) => &r.guid,
             SyncRow::CollectionImage(r) => &r.guid,
             SyncRow::Stack(r) => &r.guid,
+            SyncRow::ImageHolding(r) => &r.guid,
         }
     }
 
@@ -256,6 +314,7 @@ impl SyncRow {
             SyncRow::Collection(r) => &r.stamp,
             SyncRow::CollectionImage(r) => &r.stamp,
             SyncRow::Stack(r) => &r.stamp,
+            SyncRow::ImageHolding(r) => &r.stamp,
         }
     }
 
@@ -268,6 +327,7 @@ impl SyncRow {
             SyncRow::Collection(_) => Entity::Collection,
             SyncRow::CollectionImage(_) => Entity::CollectionImage,
             SyncRow::Stack(_) => Entity::Stack,
+            SyncRow::ImageHolding(_) => Entity::ImageHolding,
         }
     }
 }
@@ -343,6 +403,24 @@ mod hex_hash {
     }
 }
 
+/// [`hex_hash`] for an optional hash.
+mod opt_hex_hash {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Option<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(bytes) => super::hex_hash::serialize(bytes, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+        #[derive(Deserialize)]
+        struct Wrapped(#[serde(with = "super::hex_hash")] [u8; 32]);
+        Ok(Option::<Wrapped>::deserialize(d)?.map(|Wrapped(hash)| hash))
+    }
+}
+
 /// An opaque blob as base64. Used for face embeddings: 512 f32s are 2 KB raw,
 /// 2.7 KB as base64, but roughly 6 KB written out as a JSON number array.
 mod b64_blob {
@@ -388,6 +466,7 @@ mod tests {
             Entity::Collection,
             Entity::CollectionImage,
             Entity::Stack,
+            Entity::ImageHolding,
         ];
         for e in all {
             assert_eq!(Entity::from_table(e.table()), Some(e));
@@ -421,9 +500,11 @@ mod tests {
             origin_path: "/photos/a.jpg".into(),
             file_size: 1234,
             origin_raw_path: Some("/photos/a.raf".into()),
+            raw_hash: Some([0xcd; 32]),
         };
         let text = serde_json::to_string(&row).expect("serialize");
         assert!(text.contains(&"ab".repeat(32)), "hash should be hex");
+        assert!(text.contains(&"cd".repeat(32)), "the raw hash too");
         let back: ImageRow = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(row, back);
     }
@@ -441,6 +522,7 @@ mod tests {
             "origin_path":"/photos/a.jpg","file_size":9}}"#);
         let row: ImageRow = serde_json::from_str(&text).expect("deserialize");
         assert_eq!(row.origin_raw_path, None);
+        assert_eq!(row.raw_hash, None);
     }
 
     #[test]

@@ -7,6 +7,8 @@
 //! cargo test --release -p maple-db -- --ignored --nocapture listing_bench
 //! ```
 
+mod contention;
+
 use crate::{Database, SearchOrder, SearchQuery};
 use rusqlite::Connection;
 use std::time::Instant;
@@ -190,10 +192,10 @@ fn listing_bench() {
     eprintln!("\ncount_images: {ms:8.2} ms");
 
     for order in [SearchOrder::AddedDesc, SearchOrder::TakenDesc] {
-        let (from_where, mut params) = crate::all_from_where(crate::Entry::Index, &Default::default());
+        let (from_where, mut params) = crate::listing::all_from_where(crate::listing::Entry::Index, &Default::default());
         let order_by = crate::query::order_by_sql(order);
         let sql =
-            format!("SELECT {} {from_where} {order_by} LIMIT ? OFFSET ?", crate::IMAGE_COLUMNS);
+            format!("SELECT {} {from_where} {order_by} LIMIT ? OFFSET ?", crate::listing::IMAGE_COLUMNS);
         params.push(rusqlite::types::Value::Integer(300));
         params.push(rusqlite::types::Value::Integer(15_000));
         eprintln!("\n{order:?} plan:\n    {}", explain(&db.conn, &sql, &params));
@@ -236,8 +238,8 @@ fn sql_cte(order_by: &str) -> String {
 /// The shipped listing: cover eligibility and stack size as correlated
 /// subqueries over `i` alone, no join to reach across.
 fn sql_correlated(order_by: &str) -> String {
-    let (from_where, _) = crate::all_from_where(crate::Entry::Index, &Default::default());
-    format!("SELECT {} {from_where} {order_by} LIMIT ? OFFSET ?", crate::IMAGE_COLUMNS)
+    let (from_where, _) = crate::listing::all_from_where(crate::listing::Entry::Index, &Default::default());
+    format!("SELECT {} {from_where} {order_by} LIMIT ? OFFSET ?", crate::listing::IMAGE_COLUMNS)
 }
 
 /// Remove the V17 indexes so the "before" stage measures the pre-V17 planner.
@@ -473,9 +475,9 @@ fn count_experiment() {
              GROUP BY s.id
          )";
 
-    let (shipped, _) = crate::all_from_where(crate::Entry::Index, &Default::default());
+    let (shipped, _) = crate::listing::all_from_where(crate::listing::Entry::Index, &Default::default());
     let order_by = crate::query::order_by_sql(SearchOrder::AddedDesc);
-    let cols = crate::IMAGE_COLUMNS;
+    let cols = crate::listing::IMAGE_COLUMNS;
 
     const CTE_JOIN: &str = "WITH stack_covers AS (
              SELECT s.id                                   AS stack_id,
@@ -513,7 +515,7 @@ fn count_experiment() {
                       + (SELECT COUNT(*) FROM images i
                          WHERE i.status = 'present' AND i.stack_id IS NOT NULL
                            AND {})",
-                crate::STACK_COVER_PREDICATE
+                crate::listing::STACK_COVER_PREDICATE
             ),
             format!("SELECT {cols} {shipped} {order_by} LIMIT 300 OFFSET 15000"),
         ),
@@ -577,7 +579,7 @@ fn count_index_width_experiment() {
         conn.execute_batch(ddl).expect("idx");
         conn.execute_batch(IDX_TAKEN).expect("idx taken");
 
-        let (shipped, _) = crate::all_from_where(crate::Entry::Index, &Default::default());
+        let (shipped, _) = crate::listing::all_from_where(crate::listing::Entry::Index, &Default::default());
         let plain = format!("SELECT COUNT(*) {shipped}");
         let hinted = plain.replacen("FROM images i", "FROM images i NOT INDEXED", 1);
 
@@ -592,7 +594,7 @@ fn count_index_width_experiment() {
 
         // Filtered counts must not be collateral damage of the hint.
         for (fname, cid, pid) in [("collection", Some(1i64), None), ("person", None, Some(1i64))] {
-            let (fw, params) = crate::all_from_where(crate::Entry::Index, &crate::query::Filters { collection_id: cid, person_id: pid, local_only: false });
+            let (fw, params) = crate::listing::all_from_where(crate::listing::Entry::Index, &crate::query::Filters { collection_id: cid, person_id: pid, local_only: false, lost_only: false });
             let plain = format!("SELECT COUNT(*) {fw}");
             let hinted = plain.replacen("FROM images i", "FROM images i NOT INDEXED", 1);
             for (label, sql) in [("plain", &plain), ("NOT INDEXED", &hinted)] {

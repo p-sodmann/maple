@@ -3341,11 +3341,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "maple-cluster"
+name = "maple-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "maple-db",
+ "maple-import",
  "maple-state",
+ "tempfile",
  "tracing",
 ]
 
@@ -3356,13 +3359,11 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "blake3",
- "hf-hub",
  "image",
  "kamadak-exif",
+ "maple-embed",
  "maple-import",
  "maple-state",
- "ndarray",
- "ort",
  "path-slash",
  "redb",
  "rusqlite",
@@ -3370,7 +3371,6 @@ dependencies = [
  "serde_json",
  "sqlite-vec",
  "tempfile",
- "tokenizers",
  "tracing",
  "tracing-subscriber",
  "ureq",
@@ -3396,8 +3396,14 @@ name = "maple-embed"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hf-hub",
  "image",
+ "maple-import",
  "maple-state",
+ "ndarray",
+ "ort",
+ "serde",
+ "tokenizers",
  "tracing",
 ]
 
@@ -3409,7 +3415,9 @@ dependencies = [
  "blake3",
  "image",
  "kamadak-exif",
+ "libc",
  "maple-import",
+ "maple-state",
  "serde",
  "serde_json",
  "tempfile",
@@ -3469,16 +3477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "maple-tournament"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "maple-state",
- "serde",
- "tracing",
-]
-
-[[package]]
 name = "maple-ui"
 version = "0.1.0"
 dependencies = [
@@ -3489,6 +3487,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "kamadak-exif",
+ "maple-app",
  "maple-db",
  "maple-device",
  "maple-export",

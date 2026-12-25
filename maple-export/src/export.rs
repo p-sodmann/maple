@@ -81,7 +81,7 @@ pub fn load(src: &SourceRef, read: Reader) -> Result<Loaded, String> {
 }
 
 /// Step 3.
-pub fn render(loaded: &Loaded, edits: &Edits) -> Rgba32FImage {
+pub fn render(loaded: &Loaded, edits: &Edits) -> Result<Rgba32FImage, String> {
     render_export(&loaded.image, edits)
 }
 
@@ -378,7 +378,7 @@ pub fn run_plain(job: &Job, read: Reader, progress: &mut dyn FnMut(&str)) -> Res
     progress("reading");
     let loaded = load(&job.source, read)?;
     progress("rendering");
-    let img = render(&loaded, &job.edits);
+    let img = render(&loaded, &job.edits)?;
     progress("saving");
     save(job, &img, &loaded)
 }

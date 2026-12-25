@@ -10,6 +10,16 @@
 # onnxruntime at runtime instead and needs the dylib supplied separately (see
 # CLAUDE.md).
 #
+# The enhancement scripts (scripts/enhance, files git does not ignore: no venv, no
+# models) go into Contents/Resources/enhance. Maple never runs them from there:
+# the bundle is signed and read-only, so Export points the user at
+# Resources/enhance/install.sh, which copies them into the config dir and
+# builds the Python environment there.
+#
+# The Auto adjustment's model is not bundled either: Resources/adaint/fetch_model.py
+# (standard library only, so it runs from the read-only bundle) downloads it into
+# the config dir the first time Auto is clicked.
+#
 # Settings and the library live in the config dir, not inside the bundle, so
 # re-running this replaces the app without touching any data.
 #
@@ -26,7 +36,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) OUT_DIR="$2"; shift 2 ;;
     --) shift; CARGO_ARGS=("$@"); break ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -57,6 +67,21 @@ trap 'rm -rf "$STAGE"' EXIT
 S="$STAGE/Maple.app"
 mkdir -p "$S/Contents/MacOS" "$S/Contents/Resources"
 cp "$BIN" "$S/Contents/MacOS/maple"
+
+# Enhancement scripts: tracked files only, minus tests and the tuning pages.
+mkdir -p "$S/Contents/Resources/enhance"
+git ls-files -z --cached --others --exclude-standard scripts/enhance \
+  | while IFS= read -r -d '' f; do
+      case "$f" in */test_*|*.html) continue ;; esac
+      rel="${f#scripts/enhance/}"
+      mkdir -p "$S/Contents/Resources/enhance/$(dirname "$rel")"
+      cp -p "$f" "$S/Contents/Resources/enhance/$rel"
+    done
+chmod +x "$S/Contents/Resources/enhance/install.sh"
+
+# The Auto model's fetcher (maple-ui/src/export/auto_model.rs looks here).
+mkdir -p "$S/Contents/Resources/adaint"
+cp -p scripts/adaint/fetch_model.py "$S/Contents/Resources/adaint/"
 
 ICON_KEY=""
 if [[ -f assets/Maple.icns ]]; then

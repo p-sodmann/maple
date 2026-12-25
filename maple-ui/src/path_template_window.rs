@@ -23,7 +23,7 @@ use crate::PathTemplateWindow;
 /// Progress/result messages from the background restructure worker.
 enum RestructureMsg {
     Progress { done: usize, total: usize },
-    Done { moved: usize, failed: usize },
+    Done(maple_db::MoveReport),
 }
 
 /// Keeps the Slint window handle alive alongside the repeating timer that
@@ -104,21 +104,35 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<PathTemplateHandle, slint
         let planned = planned.clone();
         move || {
             let Some(w) = w.upgrade() else { return };
-            let mut settings = maple_state::Settings::load();
-            settings.path_template.folder = w.get_folder_template().to_string();
-            settings.path_template.filename = w.get_filename_template().to_string();
-            if let Err(e) = settings.save() {
-                tracing::error!("Failed to save path template settings: {e}");
-                return;
-            }
+            planned.borrow_mut().clear();
+            let template = maple_state::PathTemplateSettings {
+                folder: w.get_folder_template().to_string(),
+                filename: w.get_filename_template().to_string(),
+            };
+            let settings = match maple_state::Settings::save_path_template(template) {
+                Ok(settings) => settings,
+                Err(err) => {
+                    tracing::error!("Failed to save path template settings: {err:#}");
+                    w.set_save_failed(true);
+                    return;
+                }
+            };
+            w.set_save_failed(false);
             crate::settings_window::refresh_path_template_display();
 
-            let plan = crate::services::restructure::plan(
+            let plan = match maple_app::restructure::plan(
                 &db,
                 &settings.library_dir,
                 &settings.path_template.folder,
                 &settings.path_template.filename,
-            );
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    tracing::warn!("Cannot plan library moves: {err:#}");
+                    w.set_restructure_summary("Template saved. Could not read library paths.".into());
+                    return;
+                }
+            };
 
             if plan.is_empty() {
                 let _ = w.hide();
@@ -157,15 +171,18 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<PathTemplateHandle, slint
 
             let (tx, rx) = mpsc::channel::<RestructureMsg>();
             let db2 = db.clone();
-            std::thread::spawn(move || {
-                let summary = crate::services::restructure::execute(&db2, &plan, |done, total| {
+            // Owned by the application so exit waits for the moves to be
+            // recorded. Each move is journaled, so one cut short by a forced
+            // exit is completed on the next open.
+            let spawned = crate::background::spawn("maple-restructure", move |_stop| {
+                let summary = maple_app::restructure::execute(&db2, &plan, |done, total| {
                     let _ = tx.send(RestructureMsg::Progress { done, total });
                 });
-                let _ = tx.send(RestructureMsg::Done {
-                    moved: summary.moved,
-                    failed: summary.failed,
-                });
+                let _ = tx.send(RestructureMsg::Done(summary));
             });
+            if let Err(e) = spawned {
+                tracing::error!("cannot start the restructure worker: {e}");
+            }
 
             let w_weak = w.as_weak();
             let timer = Timer::default();
@@ -177,20 +194,19 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<PathTemplateHandle, slint
                             w.set_restructure_done(done as i32);
                             w.set_restructure_total(total as i32);
                         }
-                        Ok(RestructureMsg::Done { moved, failed }) => {
+                        Ok(RestructureMsg::Done(report)) => {
+                            let maple_db::MoveReport { moved, file_errors, database_errors } = report;
                             w.set_restructuring(false);
-                            let msg = if failed == 0 {
+                            let msg = if file_errors == 0 && database_errors == 0 {
                                 format!("Moved {moved} file{}.", if moved == 1 { "" } else { "s" })
                             } else {
-                                format!("Moved {moved}, {failed} failed.")
+                                format!("Moved {moved}. File errors: {file_errors}. Database errors: {database_errors}.")
                             };
                             w.set_restructure_summary(SharedString::from(msg));
                             // The library grid's cached records point at the
                             // pre-move paths — reload so it (and anything
                             // opened from it) sees the new locations.
-                            if moved > 0 {
-                                crate::grid::request_reload();
-                            }
+                            crate::grid::request_reload();
                             return;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
@@ -211,11 +227,22 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<PathTemplateHandle, slint
 /// Populate the window with current settings values, an initial preview,
 /// and reset any leftover restructure/confirm state from a previous run.
 fn populate(window: &PathTemplateWindow) {
-    let s = maple_state::Settings::load();
-    window.set_folder_template(SharedString::from(s.path_template.folder));
-    window.set_filename_template(SharedString::from(s.path_template.filename));
     window.set_confirm_open(false);
     window.set_restructuring(false);
+    window.set_save_failed(false);
+    let s = match maple_state::Settings::try_load() {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!("Failed to read path template settings: {err:#}");
+            window.set_folder_template(SharedString::new());
+            window.set_filename_template(SharedString::new());
+            window.set_preview_text(SharedString::new());
+            window.set_restructure_summary("Cannot read settings.toml. Check the file and reopen File Naming.".into());
+            return;
+        }
+    };
+    window.set_folder_template(SharedString::from(s.path_template.folder));
+    window.set_filename_template(SharedString::from(s.path_template.filename));
     window.set_restructure_summary(SharedString::new());
     update_preview(window);
 }

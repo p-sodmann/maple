@@ -144,6 +144,7 @@ fn review(out: &std::path::Path, dark: bool) {
     win.set_angle(-1.8);
     win.set_aspect_index(3);
     win.set_brightness(12.0);
+    win.set_auto_amount(70.0);
     win.set_backend_note("Kandinsky: generative; 1× still runs the model.".into());
     win.set_output_label("6048 × 8064 px · JPEG 95".into());
     win.set_can_back(true);

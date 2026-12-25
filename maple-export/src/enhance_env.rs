@@ -60,6 +60,29 @@ impl EnhanceEnv {
         Some(EnhanceEnv { dir: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()), python })
     }
 
+    /// The installer a macOS app bundle carries
+    /// (`Maple.app/Contents/Resources/enhance/install.sh`), if this binary
+    /// runs from one.
+    pub fn bundled_installer() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let p = exe.parent()?.join("../Resources/enhance/install.sh");
+        p.is_file().then(|| p.canonicalize().unwrap_or(p))
+    }
+
+    /// What to tell someone whose settings need the tools when none are
+    /// installed: run the bundled installer if there is one, else set up
+    /// the source checkout's copy.
+    pub fn not_installed_message(installer: Option<&Path>, install_dir: &Path) -> String {
+        match installer {
+            Some(sh) => format!(
+                "AI enhancement is not installed yet. To install it (several GB), run in Terminal:  \"{}\"  — it sets up {}. Or set Super-resolution to Off and Denoise to 0% for a plain export.",
+                sh.display(),
+                install_dir.display()
+            ),
+            None => "Enhancement needs the local tools in scripts/enhance (run `uv sync --locked --extra all --extra kandinsky` there, or scripts/enhance/install.sh). Set Super-resolution to Off and Denoise to 0% for a plain export.".into(),
+        }
+    }
+
     pub fn models(&self) -> PathBuf {
         self.dir.join("models")
     }
@@ -130,6 +153,13 @@ mod tests {
         }
         let env = EnhanceEnv::at(dir.path()).unwrap();
         (dir, env)
+    }
+
+    #[test]
+    fn the_message_names_the_bundled_installer_when_there_is_one() {
+        let m = EnhanceEnv::not_installed_message(Some(Path::new("/Applications/Maple.app/Contents/Resources/enhance/install.sh")), Path::new("/Users/x/Library/Application Support/maple/enhance"));
+        assert!(m.contains("install.sh\"") && m.contains("Application Support/maple/enhance"), "{m}");
+        assert!(EnhanceEnv::not_installed_message(None, Path::new("/x")).contains("scripts/enhance"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use maple_db::{FaceDetection, LibraryImage};
 
@@ -53,6 +53,10 @@ struct NavState {
     /// so it outlives the callback that starts it; `Timer` stops itself on
     /// completion but the slot keeps it alive until then.
     rotate_timer: Rc<RefCell<Option<Timer>>>,
+    /// The collection a photo was last added to through the picker — what
+    /// `c` adds to. Lives here because the window (and so this state) is
+    /// built once and only hidden on close, so it lasts the whole process.
+    last_collection: Rc<Cell<Option<i64>>>,
 }
 
 /// The detail window and its shared state.
@@ -121,6 +125,7 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<Detail, slint::PlatformEr
         current_image_id: Rc::new(Cell::new(0)),
         show_all_exif: Rc::new(Cell::new(false)),
         rotate_timer: Rc::new(RefCell::new(None)),
+        last_collection: Rc::new(Cell::new(None)),
     };
 
     wire_navigation(&window, &nav);
@@ -198,7 +203,7 @@ fn wire_collections(window: &DetailWindow, nav: &NavState) {
             };
             crate::services::collections::remove_image_from_collection(&nav.db, coll_id as i64, image_id);
             if let Some(w) = w.upgrade() {
-                w.set_collection_chips(load_chips(&nav.db, image_id));
+                refresh_chips(&w, &nav, image_id);
             }
         }
     });
@@ -208,10 +213,9 @@ fn wire_collections(window: &DetailWindow, nav: &NavState) {
         let w = window.as_weak();
         let nav = nav.clone();
         move || {
-            let Some(w) = w.upgrade() else { return };
-            let chips = crate::services::collections::load_all_collections(&nav.db);
-            w.set_available_collections(ModelRc::from(Rc::new(VecModel::from(chips))));
-            w.set_add_coll_panel_open(true);
+            if let Some(w) = w.upgrade() {
+                open_collection_picker(&w, &nav);
+            }
         }
     });
 
@@ -219,23 +223,94 @@ fn wire_collections(window: &DetailWindow, nav: &NavState) {
         let w = window.as_weak();
         let nav = nav.clone();
         move |coll_id| {
-            let image_id = match nav.records.borrow().get(nav.index.get()) {
-                Some(rec) => rec.id,
-                None => return,
-            };
+            let Some(image_id) = current_image_id(&nav) else { return };
             if !crate::services::collections::add_image_to_collection(&nav.db, coll_id as i64, image_id) {
                 return;
             }
+            nav.last_collection.set(Some(coll_id as i64));
             if let Some(w) = w.upgrade() {
-                w.set_collection_chips(load_chips(&nav.db, image_id));
+                let name = w
+                    .get_available_collections()
+                    .iter()
+                    .find(|c| c.id == coll_id)
+                    .map(|c| c.name)
+                    .unwrap_or_default();
+                w.set_last_collection_name(name);
+                refresh_chips(&w, &nav, image_id);
+            }
+        }
+    });
+
+    // `c`: add to the remembered collection. With none remembered yet — or
+    // one that has since been deleted — open the picker instead, so the
+    // first press is how a collection gets chosen.
+    window.on_add_to_last_collection({
+        let w = window.as_weak();
+        let nav = nav.clone();
+        move || {
+            use crate::services::collections::{add_image_to_known_collection, QuickAdd};
+            let Some(w) = w.upgrade() else { return };
+            let Some(image_id) = current_image_id(&nav) else { return };
+            let Some(coll_id) = nav.last_collection.get() else {
+                open_collection_picker(&w, &nav);
+                return;
+            };
+            match add_image_to_known_collection(&nav.db, coll_id, image_id) {
+                QuickAdd::Added(name) => {
+                    w.set_last_collection_name(name.into());
+                    refresh_chips(&w, &nav, image_id);
+                }
+                QuickAdd::AlreadyMember(name) => w.set_last_collection_name(name.into()),
+                QuickAdd::Gone => {
+                    nav.last_collection.set(None);
+                    w.set_last_collection_name("".into());
+                    open_collection_picker(&w, &nav);
+                }
             }
         }
     });
 }
 
+fn current_image_id(nav: &NavState) -> Option<i64> {
+    nav.records.borrow().get(nav.index.get()).map(|rec| rec.id)
+}
+
+fn open_collection_picker(w: &DetailWindow, nav: &NavState) {
+    match crate::services::collections::load_all_collections(&nav.db) {
+        Ok(chips) => {
+            w.set_available_collections(chips_model(chips));
+            w.set_picker_read_failed(false);
+        }
+        Err(err) => {
+            tracing::warn!("Failed to load collection picker: {err:#}");
+            w.set_picker_read_failed(true);
+        }
+    }
+    w.set_add_coll_panel_open(true);
+}
+
 // ── Info panel ────────────────────────────────────────────────────
 
 fn wire_info_panel(window: &DetailWindow, nav: &NavState) {
+    window.on_retry_image_info({
+        let w = window.as_weak();
+        let nav = nav.clone();
+        move || {
+            if let Some(window) = w.upgrade() {
+                refresh_info_rows(&window, &nav);
+            }
+        }
+    });
+    window.on_retry_details({
+        let w = window.as_weak();
+        let nav = nav.clone();
+        move || {
+            if let (Some(window), Some(id)) = (w.upgrade(), current_image_id(&nav)) {
+                refresh_details(&window, &nav, id);
+                refresh_info_rows(&window, &nav);
+            }
+        }
+    });
     window.on_toggle_all_exif({
         let w = window.as_weak();
         let nav = nav.clone();
@@ -512,7 +587,7 @@ fn show_current(detail: &Detail) {
 /// section (every captured tag beyond the curated rows above) is expanded.
 fn build_info_rows(
     rec: &LibraryImage,
-    db: &Arc<Mutex<maple_db::Database>>,
+    info: image_service::ImageInfoData,
     face_count: usize,
     show_all_exif: bool,
 ) -> ModelRc<ImageInfoRow> {
@@ -598,7 +673,6 @@ fn build_info_rows(
     }
 
     // ── AI descriptions ─────────────────────────────────────────────
-    let info = image_service::load_image_info_data(db, rec.id);
     if !info.ai_descriptions.is_empty() {
         rows.push(section("AI DESCRIPTION"));
         for (model_id, desc) in info.ai_descriptions {
@@ -645,7 +719,6 @@ fn show_record(window: &DetailWindow, nav: &NavState) {
         Some(r) => r.clone(),
         None => return,
     };
-    let db = &nav.db;
 
     let filename = rec.meta.filename.clone().unwrap_or_else(|| "Image".to_owned());
     window.set_filename(filename.into());
@@ -654,20 +727,17 @@ fn show_record(window: &DetailWindow, nav: &NavState) {
     window.set_face_panel_open(false);
     window.invoke_reset_view();
 
-    // Load face detections, embeddings, and collection chips for this image.
-    nav.current_image_id.set(rec.id);
-    let detail = image_service::load_image_detail(db, rec.id);
-    window.set_collection_chips(chips_model(detail.collection_chips));
-    *nav.faces.borrow_mut() = detail.faces;
-    *nav.known_embeddings.borrow_mut() = detail.embeddings;
-    let boxes = build_face_boxes(&nav.faces.borrow(), &nav.known_embeddings.borrow());
-    window.set_face_boxes(boxes);
-
-    // Populate the info popup rows (works whether the panel is open or closed).
-    // The "all EXIF" section collapses again whenever a different image loads.
-    nav.show_all_exif.set(false);
-    let face_count = nav.faces.borrow().len();
-    window.set_image_info_rows(build_info_rows(&rec, db, face_count, false));
+    // A failed refresh may keep this photo's data, never another photo's.
+    if nav.current_image_id.replace(rec.id) != rec.id {
+        nav.faces.borrow_mut().clear();
+        *nav.known_embeddings.borrow_mut() = EmbeddingMatrix::empty();
+        window.set_collection_chips(ModelRc::default());
+        window.set_face_boxes(ModelRc::default());
+        window.set_image_info_rows(ModelRc::default());
+        nav.show_all_exif.set(false);
+    }
+    refresh_details(window, nav, rec.id);
+    refresh_info_rows(window, nav);
 
     image_loader::load_full_image(full_image_source(&rec), window.as_weak());
 }
@@ -680,6 +750,10 @@ fn show_record(window: &DetailWindow, nav: &NavState) {
 /// (every row carries a content hash), and a failed open with a real path in
 /// the message is easier to diagnose than a silent blank.
 fn full_image_source(rec: &LibraryImage) -> image_loader::Source {
+    if rec.lost {
+        let held_on = crate::remote::blobs().peer_name(rec.origin_device.as_deref());
+        return image_loader::Source::Lost { held_on };
+    }
     match (rec.locality.is_remote(), rec.hash) {
         (true, Some(hash)) => {
             let blobs = crate::remote::blobs();
@@ -705,13 +779,50 @@ fn refresh_info_rows(window: &DetailWindow, nav: &NavState) {
     let Some(rec) = nav.records.borrow().get(nav.index.get()).cloned() else {
         return;
     };
-    let face_count = nav.faces.borrow().len();
-    window.set_image_info_rows(build_info_rows(&rec, &nav.db, face_count, nav.show_all_exif.get()));
+    match image_service::load_image_info_data(&nav.db, rec.id) {
+        Ok(info) => {
+            let face_count = nav.faces.borrow().len();
+            window.set_image_info_rows(build_info_rows(&rec, info, face_count, nav.show_all_exif.get()));
+            window.set_info_read_failed(false);
+        }
+        Err(err) => {
+            tracing::warn!("Failed to read metadata for image {}: {err:#}", rec.id);
+            // The file and camera fields are already part of the grid row.
+            // Keep them available even if the optional metadata read failed.
+            if window.get_image_info_rows().row_count() == 0 {
+                window.set_image_info_rows(build_info_rows(
+                    &rec, image_service::ImageInfoData::default(), nav.faces.borrow().len(), false,
+                ));
+            }
+            window.set_info_read_failed(true);
+        }
+    }
 }
 
-/// Load the current image's collection memberships as chip data.
-fn load_chips(db: &Arc<Mutex<maple_db::Database>>, image_id: i64) -> ModelRc<CollectionChip> {
-    chips_model(image_service::load_collection_chips(db, image_id))
+fn refresh_details(window: &DetailWindow, nav: &NavState, image_id: i64) {
+    match image_service::load_image_detail(&nav.db, image_id) {
+        Ok(detail) => {
+            window.set_collection_chips(chips_model(detail.collection_chips));
+            window.set_face_boxes(build_face_boxes(&detail.faces, &detail.embeddings));
+            *nav.faces.borrow_mut() = detail.faces;
+            *nav.known_embeddings.borrow_mut() = detail.embeddings;
+            window.set_details_read_failed(false);
+        }
+        Err(err) => {
+            tracing::warn!("Failed to read faces and collections for image {image_id}: {err:#}");
+            window.set_details_read_failed(true);
+        }
+    }
+}
+
+fn refresh_chips(window: &DetailWindow, nav: &NavState, image_id: i64) {
+    match image_service::load_collection_chips(&nav.db, image_id) {
+        Ok(chips) => window.set_collection_chips(chips_model(chips)),
+        Err(err) => {
+            tracing::warn!("Failed to refresh collections for image {image_id}: {err:#}");
+            window.set_details_read_failed(true);
+        }
+    }
 }
 
 fn chips_model(chips: Vec<CollectionChip>) -> ModelRc<CollectionChip> {
@@ -737,7 +848,23 @@ mod tests {
             search_hit: None,
             locality,
             origin_device: None,
+            lost: false,
         }
+    }
+
+    #[test]
+    fn file_details_remain_available_without_supplemental_metadata() {
+        let rec = record(Locality::Local, None);
+        let rows = build_info_rows(&rec, image_service::ImageInfoData::default(), 0, false);
+        assert!(rows.iter().any(|r| r.label == "Path" && r.value.ends_with("a.jpg")));
+        assert!(!rows.iter().any(|r| r.is_toggle));
+        let info = image_service::ImageInfoData {
+            ai_descriptions: vec![("model".into(), "portrait".into())],
+            exif_tags: vec![("Lens".into(), "50 mm".into())],
+        };
+        let rows = build_info_rows(&rec, info, 0, true);
+        assert!(rows.iter().any(|r| r.label == "model" && r.value == "portrait"));
+        assert!(rows.iter().any(|r| r.label == "Lens" && r.value == "50 mm"));
     }
 
     #[test]

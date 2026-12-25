@@ -20,6 +20,7 @@ use maple_export::render::View;
 use maple_export::{Aspect, CropRect, Edits, JobState, Session, SrBackend};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
 
+use super::compare::{self, CompareReply, CompareService, Zoom};
 use super::preview::{self, PreviewService, Reply, Request};
 use crate::{ExportReviewWindow, FilmItem};
 
@@ -45,11 +46,24 @@ struct Ui {
     custom: (f64, f64),
     loading: bool,
     error: String,
+    /// The compare view, when open; `compare_token` tells its replies from
+    /// those of one closed earlier.
+    compare: Option<CompareUi>,
+    compare_token: u64,
+}
+
+struct CompareUi {
+    token: u64,
+    /// The export's pixel size, once decoded.
+    dims: Option<(u32, u32)>,
+    zoom: Zoom,
+    seq: u64,
 }
 
 struct Review {
     window: ExportReviewWindow,
     preview: PreviewService,
+    compare: CompareService,
     ui: RefCell<Ui>,
     film: Rc<VecModel<FilmItem>>,
     save_timer: Timer,
@@ -134,12 +148,22 @@ fn build() -> Result<Rc<Review>, slint::PlatformError> {
             }
         });
     });
+    let weak = window.as_weak();
+    let compare = CompareService::start(preview::default_loader(), move |reply| {
+        let weak = weak.clone();
+        let _ = weak.upgrade_in_event_loop(move |_| {
+            if let Some(r) = review() {
+                on_compare_reply(&r, reply);
+            }
+        });
+    });
     let film = Rc::new(VecModel::<FilmItem>::default());
     window.set_film(ModelRc::from(film.clone()));
 
     let r = Rc::new(Review {
         window,
         preview,
+        compare,
         ui: RefCell::new(Ui {
             index: 0,
             seq: 0,
@@ -155,6 +179,8 @@ fn build() -> Result<Rc<Review>, slint::PlatformError> {
             custom: (16.0, 9.0),
             loading: false,
             error: String::new(),
+            compare: None,
+            compare_token: 0,
         }),
         film,
         save_timer: Timer::default(),
@@ -182,6 +208,30 @@ fn wire(r: &Rc<Review>) {
     cb!(on_area_resized, |r, pw: i32, ph: i32| {
         r.ui.borrow_mut().area = (pw.max(0) as u32, ph.max(0) as u32);
         render(&r);
+        compare_reclamp(&r, |z, _, _, _, _| z);
+    });
+    cb!(on_compare_requested, |r| compare_open(&r));
+    cb!(on_compare_closed, |r| compare_close(&r));
+    cb!(on_compare_zoom, |r, what: i32| {
+        compare_reclamp(&r, |z, w, h, vw, vh| match what {
+            0 => compare::fit(w, h, vw, vh),
+            1 => compare::zoom_about(z, 1.0, vw / 2.0, vh / 2.0, w, h, vw, vh),
+            2 => compare::zoom_about(z, z.scale * 1.5, vw / 2.0, vh / 2.0, w, h, vw, vh),
+            _ => compare::zoom_about(z, z.scale / 1.5, vw / 2.0, vh / 2.0, w, h, vw, vh),
+        });
+    });
+    cb!(on_compare_wheel, |r, delta: f32, x: f32, y: f32| {
+        let sf = r.window.window().scale_factor() as f64;
+        // Same feel as the import zoom: one notch ≈ 1.35×, and a trackpad's
+        // large deltas clamped so one flick is not a jump to the limit.
+        let notches = (delta as f64 / 50.0).clamp(-1.5, 1.5);
+        compare_reclamp(&r, |z, w, h, vw, vh| {
+            compare::zoom_about(z, z.scale * 1.35f64.powf(notches), x as f64 * sf, y as f64 * sf, w, h, vw, vh)
+        });
+    });
+    cb!(on_compare_pan, |r, dx: f32, dy: f32| {
+        let sf = r.window.window().scale_factor() as f64;
+        compare_reclamp(&r, |z, _, _, _, _| Zoom { cx: z.cx - dx as f64 * sf / z.scale, cy: z.cy - dy as f64 * sf / z.scale, ..z });
     });
     cb!(on_zoom_chosen, |r, m: i32| {
         {
@@ -283,9 +333,32 @@ fn wire(r: &Rc<Review>) {
             2 => a.contrast = v,
             3 => a.saturation = v,
             4 => a.shadows = v,
-            _ => a.highlights = v,
+            5 => a.highlights = v,
+            _ => a.auto = v.clamp(0.0, 100.0),
         }
     }));
+    // A toggle: on at full strength, or off. The amount is then the slider's.
+    // The first time, the model is fetched; Auto turns on when it arrives,
+    // provided the user is still on the photo they clicked it for.
+    cb!(on_auto_clicked, |r| {
+        let on = session(|s| s.draft(r.ui.borrow().index).edits.adjustments.auto > 0.0).unwrap_or(false);
+        if on || maple_export::adaint::is_installed() {
+            edit(&r, |e| e.adjustments.auto = if on { 0.0 } else { 100.0 });
+        } else if !super::auto_model::fetching() {
+            let i = r.ui.borrow().index;
+            set_status(&r, "Downloading the Auto model (2.5 MB, once)…", false);
+            push(&r);
+            super::auto_model::fetch(move |res| {
+                let Some(r) = review() else { return };
+                match res {
+                    Ok(()) if r.ui.borrow().index == i => edit(&r, |e| e.adjustments.auto = 100.0),
+                    Ok(()) => set_status(&r, "Auto model installed: click Auto to use it.", false),
+                    Err(e) => set_status(&r, &e, true),
+                }
+                push(&r);
+            });
+        }
+    });
     cb!(on_reset_adjustments, |r| edit(&r, |e| e.adjustments = Default::default()));
 
     cb!(on_denoise_edited, |r, v: f32| edit(&r, |e| e.enhancement.denoise = (v / 100.0).clamp(0.0, 1.0)));
@@ -306,7 +379,6 @@ fn wire(r: &Rc<Review>) {
         2 => maple_export::JpegRepair::Always,
         _ => maple_export::JpegRepair::Off,
     }));
-    cb!(on_auto_tone_toggled, |r, v: bool| edit(&r, |e| e.enhancement.auto_tone = v));
     cb!(on_faces_toggled, |r, v: bool| edit(&r, |e| e.enhancement.faces = v));
     cb!(on_apply_to_remaining, |r| {
         let i = r.ui.borrow().index;
@@ -512,6 +584,8 @@ fn go_to(r: &Rc<Review>, i: usize) {
         ui.error.clear();
         ui.loading = !ui.dims.contains_key(&i);
     }
+    // A comparison is about one photo's export.
+    compare_close(r);
     r.window.set_line_tool(false);
     r.window.set_preview(Image::default());
     for k in 0..r.film.row_count() {
@@ -581,8 +655,8 @@ fn blocker(r: &Review, e: &Edits) -> Option<String> {
             return Some("The crop shows empty corners — turn on Auto-crop or shrink the crop.".into());
         }
     if e.enhancement.needs_worker() {
-        match maple_export::enhance_env::EnhanceEnv::locate(None) {
-            None => return Some("Enhancement needs scripts/enhance with its .venv — set the model to Off and Denoise to 0 for a plain export.".into()),
+        match super::enhance::locate() {
+            None => return Some(super::enhance::not_installed_message()),
             Some(env) => {
                 for f in env.check(&e.enhancement) {
                     if let maple_export::enhance_env::Readiness::Missing(m) = f {
@@ -791,6 +865,126 @@ fn on_reply(r: &Rc<Review>, reply: Reply) {
     }
 }
 
+// ── Compare export with original ──────────────────────────────────
+
+/// The view's size in physical px.
+fn compare_view_px(r: &Review) -> (f64, f64) {
+    let sf = r.window.window().scale_factor() as f64;
+    let area = r.ui.borrow().area;
+    let (aw, ah) = if area.0 > 0 && area.1 > 0 {
+        (area.0 as f64, area.1 as f64)
+    } else {
+        let s = r.window.window().size().to_logical(sf as f32);
+        ((s.width as f64 - 360.0).max(200.0), (s.height as f64 - 220.0).max(200.0))
+    };
+    (aw * sf, ah * sf)
+}
+
+/// Open the compare view on the current photo's saved export, drawn
+/// against the source through the job's own (frozen) geometry.
+fn compare_open(r: &Rc<Review>) {
+    let i = r.ui.borrow().index;
+    let job = super::with(|m| {
+        let s = m.state.session.as_ref()?;
+        let j = s.jobs_for(i).last().and_then(|id| m.state.queue.get(*id))?;
+        (j.state == JobState::Saved).then(|| (j.source.clone(), j.edits.geometry, j.destination.clone()))
+    });
+    let Some((source, geometry, export)) = job else { return };
+    let token = {
+        let mut ui = r.ui.borrow_mut();
+        ui.compare_token += 1;
+        ui.holding = false;
+        ui.line_angle = None;
+        let token = ui.compare_token;
+        ui.compare = Some(CompareUi { token, dims: None, zoom: Zoom { scale: 1.0, cx: 0.0, cy: 0.0 }, seq: 0 });
+        token
+    };
+    let w = &r.window;
+    w.set_holding_original(false);
+    w.set_line_tool(false);
+    w.set_compare_export(Image::default());
+    w.set_compare_original(Image::default());
+    w.set_compare_showing_original(false);
+    w.set_compare_info("".into());
+    w.set_compare_status("Loading the export and its original…".into());
+    w.set_compare_open(true);
+    r.compare.open(compare::Open { token, source, geometry, export });
+    push(r);
+}
+
+fn compare_close(r: &Rc<Review>) {
+    if r.ui.borrow_mut().compare.take().is_none() {
+        return;
+    }
+    r.compare.close();
+    let w = &r.window;
+    w.set_compare_open(false);
+    w.set_compare_showing_original(false);
+    w.set_compare_export(Image::default());
+    w.set_compare_original(Image::default());
+}
+
+/// Change the compare view (`f` gets the zoom, the export size and the view
+/// size), clamp it, and ask for both images at the new view.
+fn compare_reclamp(r: &Rc<Review>, f: impl FnOnce(Zoom, u32, u32, f64, f64) -> Zoom) {
+    let (vw, vh) = compare_view_px(r);
+    let sf = r.window.window().scale_factor() as f64;
+    let req = {
+        let mut ui = r.ui.borrow_mut();
+        let Some(c) = ui.compare.as_mut() else { return };
+        let Some((w, h)) = c.dims else { return };
+        c.zoom = compare::clamp(f(c.zoom, w, h, vw, vh), w, h, vw, vh);
+        c.seq += 1;
+        let (view, out_w, out_h) = compare::region(c.zoom, w, h, vw, vh);
+        let fit = compare::fit_scale(w, h, vw, vh);
+        let mode = if (c.zoom.scale - fit).abs() < 1e-6 { 0 } else if (c.zoom.scale - 1.0).abs() < 1e-6 { 1 } else { 2 };
+        let info = format!("{w} × {h} px · {:.0} %", c.zoom.scale * 100.0);
+        (compare::ViewReq { token: c.token, seq: c.seq, view, out_w, out_h }, mode, info)
+    };
+    let (req, mode, info) = req;
+    let w = &r.window;
+    w.set_compare_zoom_mode(mode);
+    w.set_compare_info(info.into());
+    // Size the image for what is coming, so a slow render shows the last
+    // one stretched to place rather than jumping when it lands.
+    w.set_compare_img_w(req.out_w as f32 / sf as f32);
+    w.set_compare_img_h(req.out_h as f32 / sf as f32);
+    r.compare.view(req);
+}
+
+fn on_compare_reply(r: &Rc<Review>, reply: CompareReply) {
+    let current = |token: u64| r.ui.borrow().compare.as_ref().map(|c| c.token) == Some(token);
+    match reply {
+        CompareReply::Failed { token, error } => {
+            if current(token) {
+                r.window.set_compare_status(error.into());
+            }
+        }
+        CompareReply::Opened { token, w, h } => {
+            if !current(token) {
+                return;
+            }
+            if let Some(c) = r.ui.borrow_mut().compare.as_mut() {
+                c.dims = Some((w, h));
+            }
+            compare_reclamp(r, |_, w, h, vw, vh| compare::fit(w, h, vw, vh));
+        }
+        CompareReply::Rendered { token, seq, export, original } => {
+            let latest = r.ui.borrow().compare.as_ref().filter(|c| c.token == token).map(|c| c.seq);
+            if latest.is_none_or(|l| seq < l) {
+                return;
+            }
+            let img = |i: &image::RgbImage| {
+                Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(i.as_raw(), i.width(), i.height()))
+            };
+            let w = &r.window;
+            w.set_compare_export(img(&export));
+            w.set_compare_original(img(&original));
+            w.set_compare_status("".into());
+        }
+    }
+}
+
 // ── Film strip ────────────────────────────────────────────────────
 
 fn rebuild_film(r: &Rc<Review>) {
@@ -876,7 +1070,7 @@ fn push(r: &Rc<Review>) {
         let ui = r.ui.borrow();
         (ui.index, ui.status.clone(), ui.loading, ui.error.clone(), ui.line_angle, ui.full_zoom, ui.dims.get(&ui.index).copied())
     };
-    let Some((name, len, src_name, e, output, photo_status, remaining)) = super::with(|m| {
+    let Some((name, len, src_name, e, output, photo_status, remaining, can_compare)) = super::with(|m| {
         let s = m.state.session.as_ref()?;
         let src = s.sources.get(i)?;
         let e = s.draft(i).edits;
@@ -894,7 +1088,8 @@ fn push(r: &Rc<Review>) {
             None => String::new(),
         };
         let remaining = (i + 1..s.len()).filter(|k| !s.submitted.contains_key(k) && !s.draft(*k).reviewed).count();
-        Some((s.collection_name.clone(), s.len(), src.filename.clone(), e, s.output.clone(), photo_status, remaining))
+        let can_compare = job.is_some_and(|j| j.state == JobState::Saved);
+        Some((s.collection_name.clone(), s.len(), src.filename.clone(), e, s.output.clone(), photo_status, remaining, can_compare))
     }) else {
         return;
     };
@@ -906,6 +1101,7 @@ fn push(r: &Rc<Review>) {
     w.set_position_label(format!("{:0width$} / {:0width$}", i + 1, len).into());
     w.set_filename(src_name.into());
     w.set_photo_status(photo_status.into());
+    w.set_can_compare(can_compare);
     w.set_queue_label(super::queue_summary(counts).into());
     w.set_queue_paused(paused);
     w.set_queue_has_failed(counts.failed > 0);
@@ -959,6 +1155,7 @@ fn push(r: &Rc<Review>) {
     w.set_saturation(a.saturation);
     w.set_shadows(a.shadows);
     w.set_highlights(a.highlights);
+    w.set_auto_amount(a.auto);
 
     let en = e.enhancement;
     w.set_ai_available(super::ai_available());
@@ -977,7 +1174,6 @@ fn push(r: &Rc<Review>) {
         maple_export::JpegRepair::Off => 1,
         maple_export::JpegRepair::Always => 2,
     });
-    w.set_auto_tone(en.auto_tone);
     w.set_faces(en.faces);
     w.set_backend_note(
         match en.backend {

@@ -26,6 +26,7 @@
 //!            reconciliation still resolve
 //!   19 → 20: locality + origin_device columns on images — a relay servant
 //!            holds rows whose bytes live on the master
+//!   20 → 21: local move journal and import retry receipts
 //!
 //! Steps are append-only and replay history, so a fresh database still runs
 //! V2's `image_fts` creation before V17 drops it again.
@@ -460,6 +461,21 @@ pub const SYNCED_TABLES: &[&str] = &[
     "collections",
     "collection_images",
     "stacks",
+    "image_holdings",
+];
+
+/// The tables V18 versioned, frozen. Migrations replay history on a fresh
+/// database, and a table added to [`SYNCED_TABLES`] later does not exist yet
+/// when V18 runs — `image_holdings` is created by V22 with its versioning
+/// columns already in place.
+const V18_SYNCED_TABLES: &[&str] = &[
+    "images",
+    "ai_descriptions",
+    "persons",
+    "face_detections",
+    "collections",
+    "collection_images",
+    "stacks",
 ];
 
 /// Per-table versioning columns, added to each entry of [`SYNCED_TABLES`].
@@ -537,7 +553,7 @@ const V18_BACKFILL: &[&str] = &[
 /// Apply V18 to `conn`: versioning columns on every synced table, guid
 /// backfill, indexes, bookkeeping tables, and this device's identity.
 fn apply_v18(conn: &Connection) -> anyhow::Result<()> {
-    for table in SYNCED_TABLES {
+    for table in V18_SYNCED_TABLES {
         for column in V18_COLUMNS {
             add_column(conn, table, column)?;
         }
@@ -549,7 +565,7 @@ fn apply_v18(conn: &Connection) -> anyhow::Result<()> {
     // Every pre-existing row needs an identity before the UNIQUE index goes
     // on. One statement per table beats a Rust round-trip per row — a
     // 200k-image library would otherwise need 200k UPDATEs.
-    for table in SYNCED_TABLES {
+    for table in V18_SYNCED_TABLES {
         conn.execute_batch(&format!(
             "UPDATE {table} SET guid = lower(hex(randomblob(16))) WHERE guid IS NULL;"
         ))?;
@@ -564,7 +580,7 @@ fn apply_v18(conn: &Connection) -> anyhow::Result<()> {
         conn.query_row("SELECT device_id FROM sync_identity WHERE id = 1", [], |r| {
             r.get(0)
         })?;
-    for table in SYNCED_TABLES {
+    for table in V18_SYNCED_TABLES {
         conn.execute(
             &format!("UPDATE {table} SET rev_dev = ?1 WHERE rev_dev IS NULL"),
             [&device_id],
@@ -573,7 +589,7 @@ fn apply_v18(conn: &Connection) -> anyhow::Result<()> {
 
     // UNIQUE on guid enforces the identity invariant the merge engine relies
     // on; the rev index serves every watermark pull.
-    for table in SYNCED_TABLES {
+    for table in V18_SYNCED_TABLES {
         conn.execute_batch(&format!(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_guid ON {table}(guid);
              CREATE INDEX IF NOT EXISTS idx_{table}_rev  ON {table}(rev);"
@@ -654,6 +670,53 @@ const V20_ORIGIN: &str = "
     ALTER TABLE images ADD COLUMN origin_device TEXT;
 ";
 
+// These paths are local to the device. A pending move belongs to the
+// existing image row, even when the file is temporarily at another path.
+const V21: &str = "
+    CREATE INDEX IF NOT EXISTS idx_images_raw_path ON images(raw_path);
+    CREATE TABLE IF NOT EXISTS pending_moves (
+        image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+        old_path TEXT NOT NULL,
+        old_raw TEXT,
+        new_path TEXT NOT NULL,
+        new_raw TEXT,
+        CHECK ((old_raw IS NULL) = (new_raw IS NULL))
+    );
+";
+
+/// V22 — which devices hold each photo's file.
+///
+/// `images.status` is machine-local, so a file that vanished on the only
+/// device holding it used to leave every peer listing the photo as "held on
+/// <device>" and asking for it forever. Each device now publishes one row per
+/// photo it keeps locally, saying whether the file is there. Only the device
+/// named in `device_id` ever writes its row, so the rows never conflict, and
+/// several devices holding the same photo cannot hide each other's copies the
+/// way a single last-write-wins flag on `images` would.
+///
+/// The rows are a stamped projection of `status`, refreshed by
+/// `Database::publish_holdings`; nothing here deletes a photo.
+const V22: &str = "
+    CREATE TABLE IF NOT EXISTS image_holdings (
+        id         INTEGER PRIMARY KEY,
+        image_id   INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+        device_id  TEXT    NOT NULL,
+        state      TEXT    NOT NULL CHECK (state IN ('present', 'missing')),
+        changed_at INTEGER NOT NULL,
+        guid       TEXT,
+        rev        INTEGER NOT NULL DEFAULT 0,
+        rev_dev    TEXT,
+        UNIQUE (image_id, device_id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_image_holdings_guid ON image_holdings(guid);
+    CREATE INDEX IF NOT EXISTS idx_image_holdings_rev ON image_holdings(rev);
+";
+
+/// Also V22: the BLAKE3 of the companion raw file, so a transfer can verify
+/// it the way it verifies the display file. Describes content, so it
+/// replicates and is stamped like `hash`; NULL until the raw hasher
+/// (`raw_hashes.rs`) reaches the row.
+const V22_RAW_HASH: &str = "raw_hash BLOB";
 
 // ── Migration runner ─────────────────────────────────────────────
 
@@ -832,6 +895,28 @@ pub fn ensure_schema(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("PRAGMA user_version = 20")?;
     }
 
+    if version < 21 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(V21)?;
+        crate::import_retry::ensure_schema(&tx)?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_import_destination ON import_receipts(destination)",
+        )?;
+        tx.execute_batch("PRAGMA user_version = 21")?;
+        tx.commit()?;
+    }
+
+    // The rows themselves are written by `Database::publish_holdings` once
+    // the sync clock is loaded: a backfill stamped here would sit below every
+    // peer's watermark and never be sent.
+    if version < 22 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(V22)?;
+        add_column(&tx, "images", V22_RAW_HASH)?;
+        tx.execute_batch("PRAGMA user_version = 22")?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
 
@@ -968,7 +1053,7 @@ mod tests {
 
         ensure_schema(conn).expect("migrate 16 → head");
 
-        assert_eq!(user_version(conn), 20);
+        assert_eq!(user_version(conn), 22);
         assert!(exists(conn, "idx_images_listing_added"));
         assert!(exists(conn, "idx_images_listing_taken"));
         // Dropping the virtual table must take its shadow tables with it.
@@ -1026,7 +1111,7 @@ mod tests {
             .query_row("SELECT guid FROM images WHERE id = 1", [], |r| r.get(0))
             .expect("guid");
         ensure_schema(conn).expect("idempotent");
-        assert_eq!(user_version(conn), 20);
+        assert_eq!(user_version(conn), 22);
         let after: String = conn
             .query_row("SELECT guid FROM images WHERE id = 1", [], |r| r.get(0))
             .expect("guid");
@@ -1037,7 +1122,7 @@ mod tests {
     fn fresh_database_lands_on_head_without_the_fts_index() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Database::open(&dir.path().join("library.db")).expect("open");
-        assert_eq!(user_version(&db.conn), 20);
+        assert_eq!(user_version(&db.conn), 22);
         assert!(exists(&db.conn, "idx_images_listing_added"));
         assert!(exists(&db.conn, "idx_images_listing_taken"));
         assert!(!exists(&db.conn, "image_fts"));
@@ -1111,8 +1196,8 @@ mod tests {
         )
         .expect("rewind to v19");
 
-        ensure_schema(conn).expect("migrate 19 → 20");
-        assert_eq!(user_version(conn), 20);
+        ensure_schema(conn).expect("migrate 19 → head");
+        assert_eq!(user_version(conn), 22);
 
         let (locality, origin): (String, Option<String>) = conn
             .query_row("SELECT locality, origin_device FROM images", [], |r| {
@@ -1136,7 +1221,33 @@ mod tests {
                 .expect("rewind");
         }
         let db = Database::open(&path).expect("reopen");
-        assert_eq!(user_version(&db.conn), 20);
+        assert_eq!(user_version(&db.conn), 22);
+    }
+
+    #[test]
+    fn v21_adds_local_recovery_tables_without_changing_library_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Database::open(&path).unwrap();
+        let photo = dir.path().join("photo.jpg");
+        db.insert_image(&photo, &[5; 32], 5).unwrap();
+        let id = db.image_id_for_path(&photo).unwrap().unwrap();
+        let device = db.device_id().to_owned();
+        db.conn.execute_batch(
+            "DROP TABLE import_receipts;
+             DROP TABLE pending_moves;
+             DROP INDEX idx_images_raw_path;
+             PRAGMA user_version = 20;",
+        ).unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn), 22);
+        assert!(exists(&db.conn, "pending_moves"));
+        assert!(exists(&db.conn, "import_receipts"));
+        assert!(exists(&db.conn, "idx_import_destination"));
+        assert_eq!(db.device_id(), device);
+        assert_eq!(db.image_id_for_path(&photo).unwrap(), Some(id));
     }
 
     #[test]

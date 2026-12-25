@@ -19,5 +19,13 @@ blake3 = { workspace = true }
 kamadak-exif = { workspace = true }
 webp = { workspace = true }
 
+# Kill a hung worker together with anything it started (SeedVR2 runs as a
+# child of the worker and would otherwise keep the GPU).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = { workspace = true }
+# Where the tests (and the `autotone` example) find the Auto model the app
+# downloaded: `config_dir()/models`.
+maple-state = { path = "../maple-state" }

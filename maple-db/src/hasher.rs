@@ -15,14 +15,14 @@
 //! settings, the key changes and the background hasher starts working on the
 //! new key; old rows under the previous key are ignored.
 
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use maple_import::decode_image;
 use maple_state::StackSettings;
 use tracing::{info, warn};
 
-use crate::worker::WorkerHandle;
+use crate::worker::{Wake, WorkerHandle};
 use crate::{lock_db, Database, ThumbnailCache};
 
 /// How many images to hash per poll cycle before re-running the stacker.
@@ -43,119 +43,119 @@ pub fn spawn_hasher(
     settings: StackSettings,
     cache: Option<Arc<ThumbnailCache>>,
 ) -> WorkerHandle {
-    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    WorkerHandle::spawn("maple-hasher", move |stop| {
+        info!("Background hasher started (algorithm: {})", settings.algorithm_key());
 
-    std::thread::Builder::new()
-        .name("maple-hasher".into())
-        .spawn(move || {
-            info!("Background hasher started (algorithm: {})", settings.algorithm_key());
-
-            // Load the image embedder, retrying on failure (e.g. a transient
-            // network error fetching the model from HuggingFace Hub) so the
-            // worker self-heals instead of silently degrading.
-            let mut embedder = loop {
-                if stop_rx.try_recv().is_ok() {
-                    info!("Background hasher stopped before model loaded");
-                    return;
-                }
-                match load_onnx_embedder(&settings) {
-                    Ok(e) => break e,
-                    Err(err) => {
-                        warn!(
-                            "Hasher: failed to load image embedder, retrying in {IDLE_SLEEP:?}: {err}"
-                        );
-                        std::thread::sleep(IDLE_SLEEP);
+        // Load the image embedder, retrying on failure (e.g. a transient
+        // network error fetching the model from HuggingFace Hub) so the
+        // worker self-heals instead of silently degrading.
+        let mut embedder = loop {
+            if stop.is_requested() {
+                info!("Background hasher stopped before model loaded");
+                return;
+            }
+            match maple_embed::load_image_embedder(&settings) {
+                Ok(e) => break e,
+                Err(err) => {
+                    warn!(
+                        "Hasher: failed to load image embedder, retrying in {IDLE_SLEEP:?}: {err}"
+                    );
+                    if stop.wait(IDLE_SLEEP) == Wake::Stopped {
+                        return;
                     }
                 }
+            }
+        };
+
+        let algorithm = settings.algorithm_key();
+
+        // `done` tracks images hashed in the current "run" (resets when
+        // we go idle and come back).  `total` is sampled once per run so
+        // the fraction is stable across batches.
+        let mut done: usize = 0;
+        let mut total: usize = 0;
+
+        loop {
+            if stop.is_requested() {
+                info!("Background hasher stopped");
+                break;
+            }
+
+            let pending = {
+                let guard = lock_db(&db);
+                guard.images_without_hash(&algorithm, BATCH_SIZE).unwrap_or_default()
             };
+            // `pending` is now Vec<(i64, PathBuf, Option<[u8;32]>)>
 
-            let algorithm = settings.algorithm_key();
+            if pending.is_empty() {
+                if done > 0 {
+                    info!("Hasher: finished — hashed {done} image(s)");
+                    done = 0;
+                    total = 0;
+                }
+                if stop.wait(IDLE_SLEEP) == Wake::Stopped {
+                    break;
+                }
+                continue;
+            }
 
-            // `done` tracks images hashed in the current "run" (resets when
-            // we go idle and come back).  `total` is sampled once per run so
-            // the fraction is stable across batches.
-            let mut done: usize = 0;
-            let mut total: usize = 0;
+            // Sample the total once when we first detect work in this run.
+            if total == 0 {
+                total = lock_db(&db)
+                    .count_images_without_hash(&algorithm)
+                    .unwrap_or(pending.len());
+                info!(
+                    "Hasher: starting — {} image(s) to hash (algorithm: {algorithm})",
+                    total
+                );
+            }
 
-            loop {
-                if stop_rx.try_recv().is_ok() {
-                    info!("Background hasher stopped");
+            let mut newly_hashed: Vec<i64> = Vec::new();
+
+            for (image_id, path, content_hash) in &pending {
+                if stop.is_requested() {
                     break;
                 }
 
-                let pending = {
-                    let guard = lock_db(&db);
-                    guard.images_without_hash(&algorithm, BATCH_SIZE).unwrap_or_default()
-                };
-                // `pending` is now Vec<(i64, PathBuf, Option<[u8;32]>)>
+                let result = hash_onnx(
+                    *image_id,
+                    path,
+                    content_hash.as_ref(),
+                    cache.as_deref(),
+                    &mut embedder,
+                    &db,
+                    &algorithm,
+                );
 
-                if pending.is_empty() {
-                    if done > 0 {
-                        info!("Hasher: finished — hashed {done} image(s)");
-                        done = 0;
-                        total = 0;
+                match result {
+                    Ok(()) => {
+                        done += 1;
+                        newly_hashed.push(*image_id);
+                        info!(
+                            "Hasher: {done}/{total} — {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("?")
+                        );
                     }
-                    std::thread::sleep(IDLE_SLEEP);
-                    continue;
+                    Err(e) => warn!("Hasher: failed to hash {}: {e}", path.display()),
                 }
-
-                // Sample the total once when we first detect work in this run.
-                if total == 0 {
-                    total = lock_db(&db)
-                        .count_images_without_hash(&algorithm)
-                        .unwrap_or(pending.len());
-                    info!(
-                        "Hasher: starting — {} image(s) to hash (algorithm: {algorithm})",
-                        total
-                    );
-                }
-
-                let mut newly_hashed: Vec<i64> = Vec::new();
-
-                for (image_id, path, content_hash) in &pending {
-                    if stop_rx.try_recv().is_ok() {
-                        break;
-                    }
-
-                    let result = hash_onnx(
-                        *image_id,
-                        path,
-                        content_hash.as_ref(),
-                        cache.as_deref(),
-                        &mut embedder,
-                        &db,
-                        &algorithm,
-                    );
-
-                    match result {
-                        Ok(()) => {
-                            done += 1;
-                            newly_hashed.push(*image_id);
-                            info!(
-                                "Hasher: {done}/{total} — {}",
-                                path.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("?")
-                            );
-                        }
-                        Err(e) => warn!("Hasher: failed to hash {}: {e}", path.display()),
-                    }
-                }
-
-                // Compare the newly hashed images against all existing ones
-                // and merge them into stacks where similarity is detected.
-                if !newly_hashed.is_empty() {
-                    if let Err(e) = crate::stacker::update_stacks(&db, &algorithm, &newly_hashed, &settings) {
-                        warn!("Hasher: stacker update failed: {e}");
-                    }
-                }
-
-                std::thread::sleep(WORK_SLEEP);
             }
-        })
-        .expect("failed to spawn maple-hasher thread");
 
-    WorkerHandle::from_sync_sender(stop_tx)
+            // Compare the newly hashed images against all existing ones
+            // and merge them into stacks where similarity is detected.
+            if !newly_hashed.is_empty() {
+                if let Err(e) = crate::stacker::update_stacks(&db, &algorithm, &newly_hashed, &settings) {
+                    warn!("Hasher: stacker update failed: {e}");
+                }
+            }
+
+            if stop.wait(WORK_SLEEP) == Wake::Stopped {
+                break;
+            }
+        }
+    })
+    .expect("failed to spawn maple-hasher thread")
 }
 
 // ── Image embedding ────────────────────────────────────────────────────────────
@@ -191,31 +191,4 @@ fn hash_onnx(
     let blob: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes()).collect();
     lock_db(db).insert_image_hash(image_id, algorithm, &blob)?;
     Ok(())
-}
-
-/// Load the ONNX image embedder for `settings`, fetching the model from
-/// HuggingFace Hub if `onnx_file` isn't already an existing absolute path.
-///
-/// Exposed publicly so other callers (e.g. the import browser, which wants
-/// to compute the same embeddings during an SD-card scan) can load the
-/// exact same model the background hasher would, rather than duplicating
-/// this logic.
-pub fn load_onnx_embedder(settings: &StackSettings) -> anyhow::Result<crate::models::OnnxImageEmbedder> {
-    let onnx_path = {
-        let p = std::path::Path::new(&settings.onnx_file);
-        if p.is_absolute() && p.exists() {
-            p.to_path_buf()
-        } else {
-            crate::models::fetch_image_model(&settings.model_repo, &settings.onnx_file)?
-        }
-    };
-    let device: crate::models::ModelDevice = settings.device.parse().unwrap_or_default();
-    crate::models::OnnxImageEmbedder::load(
-        &onnx_path,
-        &device,
-        settings.shortest_edge,
-        settings.image_size,
-        settings.image_mean,
-        settings.image_std,
-    )
 }

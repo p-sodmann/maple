@@ -27,8 +27,8 @@ pub use apply::ApplyReport;
 pub use collect::DEFAULT_MAX_REVS;
 pub use originals::MissingOriginal;
 pub use wire::{
-    AiDescriptionRow, CollectionImageRow, CollectionRow, Entity, FaceRow, GuidAlias, ImageRow,
-    PersonRow, StackRow, Stamp, SyncBatch, SyncRow, Tombstone,
+    AiDescriptionRow, CollectionImageRow, CollectionRow, Entity, FaceRow, GuidAlias, HoldingRow,
+    HoldingState, ImageRow, PersonRow, StackRow, Stamp, SyncBatch, SyncRow, Tombstone,
 };
 
 #[cfg(test)]

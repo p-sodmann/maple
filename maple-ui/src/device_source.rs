@@ -176,7 +176,7 @@ impl Staging {
     /// Read `path` straight off the device into memory.
     pub fn read(&self, path: &Path, timeout: Duration) -> anyhow::Result<Vec<u8>> {
         let index = self.index_of(path)?;
-        self.session.read(index, timeout)
+        maple_import::read_metrics::measure(|| self.session.read(index, timeout))
     }
 
     /// Download `path` into the staging folder unless it is already there.
@@ -186,7 +186,7 @@ impl Staging {
         if std::fs::metadata(path).is_ok_and(|m| m.len() == remote.size) {
             return Ok(());
         }
-        let bytes = self.session.read(index, timeout)?;
+        let bytes = maple_import::read_metrics::measure(|| self.session.read(index, timeout))?;
         let dir = path.parent().ok_or_else(|| anyhow::anyhow!("no parent: {}", path.display()))?;
         std::fs::create_dir_all(dir)?;
         // A unique dot-prefixed scratch name: two threads may fetch the same

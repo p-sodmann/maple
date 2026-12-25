@@ -422,6 +422,134 @@ fn a_file_missing_on_one_device_stays_present_on_the_other() {
     );
 }
 
+fn holding_states(db: &Database) -> Vec<(String, String)> {
+    let mut stmt = db
+        .conn
+        .prepare("SELECT device_id, state FROM image_holdings ORDER BY device_id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    rows
+}
+
+/// The fact a peer *can* use: not "missing" (that is B's disk), but "the
+/// device that held this file no longer does".
+#[test]
+fn a_lost_file_is_reported_to_the_other_device() {
+    let mut p = Pair::new();
+    let path = PathBuf::from("/photos/a.jpg");
+    p.a.insert_image(&path, &hash(1), 1024).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    let a_dev = p.a.device_id().to_owned();
+    assert_eq!(holding_states(&p.b), [(a_dev.clone(), "present".into())]);
+
+    p.a.mark_missing(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(holding_states(&p.b), [(a_dev.clone(), "missing".into())]);
+
+    // B holds no copy, so it publishes nothing of its own about this photo.
+    p.b.publish_holdings().unwrap();
+    assert_eq!(holding_states(&p.b).len(), 1);
+
+    p.a.mark_present(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(holding_states(&p.b), [(a_dev, "present".into())]);
+}
+
+/// Asking for a file nobody holds cannot succeed, so a lost photo leaves the
+/// transfer queues, and comes back the moment its holder finds it again.
+#[test]
+fn a_lost_photo_is_not_requested() {
+    let mut p = Pair::new();
+    let path = PathBuf::from("/photos/a.jpg");
+    p.a.insert_image(&path, &hash(1), 1024).unwrap();
+    p.a.insert_image(&PathBuf::from("/photos/unknown.jpg"), &hash(2), 1024).unwrap();
+    // Only the first photo's holding is published; the second stands in for a
+    // row replicated by a build that predates holdings.
+    p.a.publish_holdings().unwrap();
+    p.a.conn
+        .execute("DELETE FROM image_holdings WHERE image_id = (SELECT id FROM images WHERE hash = ?1)",
+                 [hash(2).as_slice()])
+        .unwrap();
+    p.converge();
+    let queued = |db: &Database| {
+        (db.originals_to_fetch(10).unwrap().len(), db.wanted_hashes(10).unwrap().len(),
+         db.remote_original_counts().unwrap().iter().map(|(_, n)| *n).sum::<i64>())
+    };
+    assert_eq!(queued(&p.b), (2, 2, 2));
+
+    p.a.mark_missing(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(queued(&p.b), (1, 1, 1), "only the photo nobody reported on is still asked for");
+
+    p.a.mark_present(&path).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(queued(&p.b), (2, 2, 2));
+}
+
+/// A raw hash is a content fact: an edit made where the hash was not yet
+/// known must not erase it, whichever way the two sides sync first.
+#[test]
+fn a_raw_hash_survives_a_newer_edit_that_lacked_it() {
+    for a_first in [true, false] {
+        let mut p = Pair::new();
+        let jpg = PathBuf::from("/photos/a.jpg");
+        let raf = PathBuf::from("/photos/a.raf");
+        p.a.insert_image_with_raw(&jpg, &hash(1), 10, Some(&raf)).unwrap();
+        p.converge();
+
+        let a_id = p.a.image_id_for_path(&jpg).unwrap().unwrap();
+        p.a.record_raw_hashes(&[(a_id, raf.clone(), [5; 32])]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // B edits the photo without having heard of the hash.
+        let b_id: i64 = p.b.conn.query_row("SELECT id FROM images", [], |r| r.get(0)).unwrap();
+        let stack = p.b.create_stack().unwrap();
+        p.b.set_image_stack(b_id, Some(stack)).unwrap();
+
+        if a_first {
+            p.a_to_b();
+        } else {
+            p.b_to_a();
+        }
+        p.converge();
+
+        assert_eq!(p.a.raw_hash_of(a_id).unwrap(), Some([5; 32]), "a_first = {a_first}");
+        assert_eq!(p.b.raw_hash_of(b_id).unwrap(), Some([5; 32]), "a_first = {a_first}");
+        assert_eq!(projection(&p.a), projection(&p.b));
+    }
+}
+
+/// Two devices holding the same photo each say so, and one losing its copy
+/// cannot hide the other's.
+#[test]
+fn each_device_reports_its_own_copy_of_a_shared_photo() {
+    let mut p = Pair::new();
+    p.a.insert_image(&PathBuf::from("/a/x.jpg"), &hash(7), 1024).unwrap();
+    p.b.insert_image(&PathBuf::from("/b/x.jpg"), &hash(7), 1024).unwrap();
+    p.a.publish_holdings().unwrap();
+    p.b.publish_holdings().unwrap();
+    p.converge();
+    assert_eq!(count(&p.a, "images"), 1, "the same bytes unify");
+
+    p.b.mark_missing(&PathBuf::from("/b/x.jpg")).unwrap();
+    p.b.publish_holdings().unwrap();
+    p.converge();
+
+    let (a_dev, b_dev) = (p.a.device_id().to_owned(), p.b.device_id().to_owned());
+    let mut expected = vec![(a_dev, "present".to_owned()), (b_dev, "missing".to_owned())];
+    expected.sort();
+    assert_eq!(holding_states(&p.a), expected);
+    assert_eq!(holding_states(&p.b), expected);
+}
+
 /// §3.5: a photo that arrives from a peer is a real library entry whose bytes
 /// happen to be elsewhere.
 #[test]
@@ -678,7 +806,7 @@ fn a_batch_never_splits_a_stamp_group() {
             c
         })
         .collect();
-    db.tombstone("collections", &ids).unwrap();
+    db.delete_synced("collections", &ids).unwrap();
 
     // Ask for a single stamp's worth of changes, starting just below the
     // tombstone group.
@@ -904,6 +1032,32 @@ fn random_edit(db: &Database, rng: &mut Rng, tag: &str) {
             }
         }
     }
+
+    // A file this device holds comes and goes. Holdings are published the
+    // way the scanner publishes them: in a sweep after the status change.
+    if rng.below(3) == 0 {
+        if let Some(id) = pick(db, "images", rng) {
+            let row: Option<(String, String, String)> = db
+                .conn
+                .query_row(
+                    "SELECT path, status, locality FROM images WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            if let Some((path, status, locality)) = row {
+                if locality == "local" {
+                    let path = PathBuf::from(path);
+                    let _ = if status == "present" {
+                        db.mark_missing(&path)
+                    } else {
+                        db.mark_present(&path)
+                    };
+                }
+            }
+        }
+        db.publish_holdings().unwrap();
+    }
 }
 
 #[test]
@@ -958,4 +1112,238 @@ fn convergence_survives_tiny_batches() {
     }
 
     assert_eq!(projection(&p.a), projection(&p.b));
+}
+
+#[test]
+fn an_unreadable_change_blocks_the_window_until_repaired() {
+    let mut p = Pair::new();
+    let first = add_photo(&p.a, "a.jpg", 1);
+    add_photo(&p.a, "b.jpg", 2);
+    p.a.conn.execute("UPDATE images SET hash = x'01' WHERE id = ?1", [first]).unwrap();
+    assert!(p.a.collect_changes(0, 100).is_err());
+    p.a.conn.execute("UPDATE images SET hash = ?1 WHERE id = ?2",
+                     rusqlite::params![hash(1).as_slice(), first]).unwrap();
+    p.a_to_b();
+    assert_eq!(count(&p.b, "images"), 2);
+
+    p.b.conn.execute("UPDATE images SET hash = x'00'", []).unwrap();
+    assert!(p.b.wanted_hashes(10).is_err());
+    assert!(p.b.originals_to_fetch(10).is_err());
+}
+
+#[test]
+fn bad_tombstones_and_aliases_cannot_be_acknowledged() {
+    let p = Pair::new();
+    p.a.conn.execute_batch(
+        "INSERT INTO sync_tombstones(guid, entity, rev, rev_dev) VALUES ('gone','unknown',1,'a');
+         INSERT INTO sync_guid_aliases(alias, guid, rev, rev_dev) VALUES ('old','new',2,x'01');",
+    ).unwrap();
+    assert!(p.a.collect_changes(0, 1).is_err());
+    assert!(p.a.collect_changes(1, 1).is_err());
+    p.a.conn.execute_batch(
+        "UPDATE sync_tombstones SET entity = 'images';
+         UPDATE sync_guid_aliases SET rev_dev = 'a';",
+    ).unwrap();
+    let batch = p.a.collect_changes(0, 2).unwrap();
+    assert_eq!((batch.tombstones.len(), batch.aliases.len(), batch.next_rev), (1, 1, 2));
+}
+
+#[test]
+fn replay_cannot_replace_a_newer_face_assignment() {
+    let p = Pair::new();
+    let image = add_photo(&p.a, "a.jpg", 1);
+    let face = p.a.insert_face_detection(image, [0.1, 0.2, 0.3, 0.4], &[0.5; 512], 0.9).unwrap();
+    let ada = p.a.upsert_person("Ada").unwrap();
+    p.a.assign_face_to_person(face, Some(ada)).unwrap();
+    let old = p.a.collect_changes(0, 100).unwrap();
+    p.b.apply_batch(&old).unwrap();
+    let local_face: i64 = p.b.conn.query_row("SELECT id FROM face_detections", [], |r| r.get(0)).unwrap();
+    let grace = p.b.upsert_person("Grace").unwrap();
+    p.b.assign_face_to_person(local_face, Some(grace)).unwrap();
+    let report = p.b.apply_batch(&old).unwrap();
+    let assigned: i64 = p.b.conn.query_row("SELECT person_id FROM face_detections", [], |r| r.get(0)).unwrap();
+    assert_eq!(assigned, grace);
+    assert!(report.touched_persons.is_empty());
+}
+
+#[test]
+fn one_revision_pages_keep_nullable_references_even_when_targets_are_newer() {
+    let p = Pair::new();
+    let image = add_photo(&p.a, "a.jpg", 1);
+    let stack = p.a.create_stack().unwrap();
+    p.a.set_image_stack(image, Some(stack)).unwrap();
+    p.a.set_stack_cover(stack, image).unwrap();
+    let face = p.a.insert_face_detection(image, [0.1, 0.2, 0.3, 0.4], &[0.5; 512], 0.9).unwrap();
+    let ada = p.a.upsert_person("Ada").unwrap();
+    p.a.assign_face_to_person(face, Some(ada)).unwrap();
+    p.a.rename_person(ada, "Ada Lovelace").unwrap();
+    let parent = p.a.create_collection("Places", "#fff", None).unwrap();
+    p.a.create_collection("Iceland", "#fff", Some(parent)).unwrap();
+    p.a.rename_collection(parent, "Travel").unwrap();
+
+    let mut since = 0;
+    loop {
+        let batch = p.a.collect_changes(since, 1).unwrap();
+        if batch.is_empty() { break; }
+        assert!(batch.next_rev > since);
+        assert_eq!(p.b.apply_batch(&batch).unwrap().deferred, 0);
+        since = batch.next_rev;
+    }
+    for sql in [
+        "SELECT COUNT(*) FROM images i JOIN stacks s ON i.stack_id=s.id AND s.cover_image_id=i.id",
+        "SELECT COUNT(*) FROM face_detections f JOIN persons p ON f.person_id=p.id WHERE p.name='Ada Lovelace'",
+        "SELECT COUNT(*) FROM collections c JOIN collections p ON c.parent_id=p.id WHERE p.name='Travel'",
+    ] {
+        assert_eq!(p.b.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn alias_chains_preserve_the_winner_and_its_delete_across_replay() {
+    use super::{GuidAlias, Tombstone};
+    let p = Pair::new();
+    add_photo(&p.a, "a.jpg", 1);
+    let original = p.a.collect_changes(0, 100).unwrap();
+    let lost = original.rows[0].guid();
+    let rev = original.next_rev;
+    let aliases = SyncBatch {
+        aliases: vec![
+            GuidAlias { alias: "middle".into(), guid: "winner".into(), stamp: Stamp::new(rev + 1, "b") },
+            GuidAlias { alias: lost.into(), guid: "middle".into(), stamp: Stamp::new(rev + 2, "b") },
+        ],
+        ..Default::default()
+    };
+    p.b.apply_batch(&aliases).unwrap();
+    p.b.apply_batch(&original).unwrap();
+    let guid: String = p.b.conn.query_row("SELECT guid FROM images", [], |r| r.get(0)).unwrap();
+    assert_eq!(guid, "winner");
+    let delete = SyncBatch {
+        tombstones: vec![Tombstone {
+            guid: lost.into(),
+            entity: Entity::Image,
+            stamp: Stamp::new(rev + 3, "b"),
+        }],
+        ..Default::default()
+    };
+    p.b.apply_batch(&delete).unwrap();
+    assert_eq!(p.b.apply_batch(&original).unwrap().stale, 1);
+    assert_eq!(count(&p.b, "images"), 0);
+    let batch = p.b.collect_changes(0, 100).unwrap();
+    assert_eq!(batch.tombstones[0].guid, "winner");
+}
+
+#[test]
+fn cyclic_aliases_roll_back_the_batch() {
+    use super::GuidAlias;
+    let p = Pair::new();
+    let batch = SyncBatch {
+        aliases: [("a", "b"), ("b", "a")].into_iter().map(|(from, to)| GuidAlias {
+            alias: from.into(), guid: to.into(), stamp: Stamp::new(1, "b"),
+        }).collect(),
+        ..Default::default()
+    };
+    assert!(p.b.apply_batch(&batch).is_err());
+    assert_eq!(count(&p.b, "sync_guid_aliases"), 0);
+}
+
+#[test]
+fn image_cascade_invalidates_person_even_if_face_tombstone_arrives_last() {
+    let p = Pair::new();
+    let image = add_photo(&p.a, "a.jpg", 1);
+    let face = p.a.insert_face_detection(image, [0.1, 0.2, 0.3, 0.4], &[0.5; 512], 0.9).unwrap();
+    let person = p.a.upsert_person("Ada").unwrap();
+    p.a.assign_face_to_person(face, Some(person)).unwrap();
+    let initial = p.a.collect_changes(0, 100).unwrap();
+    p.b.apply_batch(&initial).unwrap();
+    p.a.delete_synced("images", &[image]).unwrap();
+    let mut deletion = p.a.collect_changes(initial.next_rev, 100).unwrap();
+    deletion.tombstones.sort_by_key(|t| t.entity != Entity::Image);
+    let report = p.b.apply_batch(&deletion).unwrap();
+    let local_person: i64 = p.b.conn.query_row("SELECT id FROM persons", [], |r| r.get(0)).unwrap();
+    assert_eq!(report.touched_persons, vec![local_person]);
+    assert_eq!(count(&p.b, "face_detections"), 0);
+}
+
+#[test]
+fn membership_upsert_refreshes_its_actual_collection() {
+    let mut p = Pair::new();
+    let image = add_photo(&p.a, "a.jpg", 1);
+    let collection = p.a.create_collection("People", "#fff", None).unwrap();
+    p.a_to_b();
+    let b_image: i64 = p.b.conn.query_row("SELECT id FROM images", [], |r| r.get(0)).unwrap();
+    let b_collection: i64 = p.b.conn.query_row("SELECT id FROM collections", [], |r| r.get(0)).unwrap();
+    p.b.add_image_to_collection(b_collection, b_image).unwrap();
+    p.b.create_collection("Other", "#fff", None).unwrap();
+    p.a.observe_remote_rev(p.b.stamp().unwrap().0);
+    p.a.add_image_to_collection(collection, image).unwrap();
+    let report = p.a_to_b();
+    assert_eq!(report.touched_collections, vec![b_collection]);
+    assert_eq!(count(&p.b, "collection_images"), 1);
+}
+
+#[test]
+fn independent_unique_rows_keep_the_newer_edit_in_both_directions() {
+    let mut p = Pair::new();
+    let image = add_photo(&p.a, "a.jpg", 1);
+    p.a_to_b();
+    let b_image: i64 = p.b.conn.query_row("SELECT id FROM images", [], |r| r.get(0)).unwrap();
+    let trip = p.a.create_collection("Trip", "old", None).unwrap();
+    p.a.add_image_to_collection(trip, image).unwrap();
+    p.a.upsert_person("Ada").unwrap();
+    p.a.insert_ai_description(image, "test", "old").unwrap();
+    let old = p.a.collect_changes(p.b_seen, 100).unwrap();
+    p.b.observe_remote_rev(old.next_rev);
+    let newer = p.b.create_collection("Trip", "new", None).unwrap();
+    p.b.add_image_to_collection(newer, b_image).unwrap();
+    p.b.upsert_person("Ada").unwrap();
+    p.b.insert_ai_description(b_image, "test", "new").unwrap();
+    let expected = p.b.collect_changes(0, 100).unwrap();
+    let report = p.b.apply_batch(&old).unwrap();
+    assert!(!report.changed());
+    assert_eq!(p.b.collect_changes(0, 100).unwrap(), expected);
+    p.a.apply_batch(&expected).unwrap();
+    assert_eq!(p.a.ai_description_for_image(image, "test").unwrap().as_deref(), Some("new"));
+    assert_eq!(p.a.collection_by_id(trip).unwrap().unwrap().color, "new");
+    assert_eq!(count(&p.a, "collection_images"), 1);
+    assert_eq!(p.a.apply_batch(&old).unwrap().updated, 0);
+}
+
+#[test]
+fn alias_arrival_never_beats_a_newer_delete_or_revives_an_old_version() {
+    use super::{GuidAlias, Tombstone};
+    for (delete_first, retire_before_delete) in [(true, true), (true, false), (false, false)] {
+        let p = Pair::new();
+        add_photo(&p.a, "a.jpg", 1);
+        let original = p.a.collect_changes(0, 100).unwrap();
+        p.b.apply_batch(&original).unwrap();
+        let old = original.rows[0].guid().to_owned();
+        let alias = SyncBatch {
+            aliases: vec![GuidAlias {
+                alias: old.clone(),
+                guid: "winner".into(),
+                stamp: Stamp::new(original.next_rev + 1, "peer"),
+            }],
+            ..Default::default()
+        };
+        let delete = SyncBatch {
+            tombstones: vec![Tombstone {
+                entity: Entity::Image,
+                guid: if retire_before_delete { old } else { "winner".into() },
+                stamp: Stamp::new(original.next_rev + 2, "peer"),
+            }],
+            ..Default::default()
+        };
+        if delete_first {
+            p.b.apply_batch(&delete).unwrap();
+            p.b.apply_batch(&alias).unwrap();
+        } else {
+            p.b.apply_batch(&alias).unwrap();
+            p.b.apply_batch(&delete).unwrap();
+        }
+        p.b.apply_batch(&original).unwrap();
+        assert_eq!(count(&p.b, "images"), 0);
+        let sent = p.b.collect_changes(0, 100).unwrap();
+        assert_eq!(sent.tombstones.len(), 1);
+        assert_eq!(sent.tombstones[0].guid, "winner");
+    }
 }

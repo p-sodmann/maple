@@ -2,10 +2,9 @@
 resolver = "2"
 members = [
     "maple",
+    "maple-app",
     "maple-ui",
     "maple-embed",
-    "maple-cluster",
-    "maple-tournament",
     "maple-import",
     "maple-state",
     "maple-db",
@@ -37,7 +36,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "fs", "sync", "macros"] 
 
 # ONNX Runtime (ort 2.x — supports CPU, CUDA, TensorRT via execution providers).
 # Backend is chosen via maple-db's `cpu` (default) / `gpu` Cargo features, not
-# here — see maple-db/Cargo.toml for the two feature sets and CLAUDE.md for how
+# here — see maple-embed/Cargo.toml for the two feature sets and CLAUDE.md for how
 # to build each variant. default-features = false so neither backend leaks in
 # by accident.
 ort = { version = "=2.0.0-rc.12", default-features = false }

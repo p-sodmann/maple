@@ -91,22 +91,28 @@ pub fn plan_moves(
         let stem = path_template::render_filename_stem(filename_template, &ctx);
         let stem = if stem.is_empty() { original_stem.to_owned() } else { stem };
 
-        let new_path = unique_path(&stem, extension, &target_dir, &claimed, &c.current_path);
-
-        if new_path == c.current_path {
+        // A collision on either extension must suffix both names together.
+        let (new_path, new_raw_path) = (0u64..).find_map(|n| {
+            let name = if n == 0 { stem.clone() } else { format!("{stem}_{n}") };
+            let display = target_dir.join(file_name(&name, extension));
+            if display != c.current_path && claimed.contains(&display) {
+                return None;
+            }
+            let raw = c.current_raw_path.as_ref().map(|path| {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                target_dir.join(file_name(&name, ext))
+            });
+            if raw != c.current_raw_path && raw.as_ref().is_some_and(|p| claimed.contains(p)) {
+                return None;
+            }
+            Some((display, raw))
+        }).expect("a finite library always has a free suffix");
+        if new_path == c.current_path && new_raw_path == c.current_raw_path {
             continue;
         }
-
-        claimed.remove(&c.current_path);
+        // Keep old paths reserved too: a previous move may fail or be interrupted.
         claimed.insert(new_path.clone());
-
-        let new_raw_path = c.current_raw_path.as_ref().map(|raw| {
-            let raw_ext = raw.extension().and_then(|e| e.to_str()).unwrap_or("");
-            target_dir.join(file_name(&stem, raw_ext))
-        });
-        if let Some(raw) = &new_raw_path {
-            claimed.insert(raw.clone());
-        }
+        claimed.extend(new_raw_path.iter().cloned());
 
         let new_filename = new_path
             .file_name()
@@ -125,33 +131,6 @@ pub fn plan_moves(
     }
 
     planned
-}
-
-/// Resolve `stem.extension` inside `dir` to a path not present in `claimed`,
-/// suffixing with `_1`, `_2`, … on collision. `own_current_path` is always
-/// accepted even if `claimed` contains it (it's this candidate's own,
-/// about-to-be-vacated, current location).
-fn unique_path(
-    stem: &str,
-    extension: &str,
-    dir: &Path,
-    claimed: &HashSet<PathBuf>,
-    own_current_path: &Path,
-) -> PathBuf {
-    let candidate = dir.join(file_name(stem, extension));
-    if candidate == own_current_path || !claimed.contains(&candidate) {
-        return candidate;
-    }
-
-    for n in 1..u32::MAX {
-        let candidate = dir.join(file_name(&format!("{stem}_{n}"), extension));
-        if candidate == own_current_path || !claimed.contains(&candidate) {
-            return candidate;
-        }
-    }
-
-    // Extremely unlikely fallback.
-    dir.join(file_name(stem, extension))
 }
 
 fn file_name(stem: &str, extension: &str) -> String {
@@ -250,15 +229,25 @@ fn move_one(mv: &PlannedMove) -> Result<(), String> {
     Ok(())
 }
 
-/// Rename `from` to `to`, falling back to copy+remove on cross-device
-/// errors (or any other rename failure).
+/// Publish without replacing a pre-existing name. A hard link followed
+/// by unlink keeps same-volume moves cheap. On other filesystems reserve
+/// the destination exclusively and finish copying before unlinking.
 fn move_file(from: &Path, to: &Path) -> Result<(), String> {
-    if std::fs::rename(from, to).is_ok() {
+    if from == to {
         return Ok(());
     }
-    std::fs::copy(from, to).map_err(|e| format!("{e}"))?;
-    std::fs::remove_file(from).map_err(|e| format!("{e}"))?;
-    Ok(())
+    if let Err(err) = std::fs::hard_link(from, to) {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(err.to_string());
+        }
+        let mut source = std::fs::File::open(from).map_err(|e| e.to_string())?;
+        let mut out = std::fs::File::create_new(to).map_err(|e| e.to_string())?;
+        std::io::copy(&mut source, &mut out).map_err(|e| e.to_string())?;
+        out.set_permissions(source.metadata().map_err(|e| e.to_string())?.permissions())
+            .map_err(|e| e.to_string())?;
+        out.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::remove_file(from).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -371,6 +360,30 @@ mod tests {
         assert_eq!(summary.moved, 1);
         assert!(dir.path().join("2024").join("a.jpg").exists());
         assert!(dir.path().join("2024").join("a.RAF").exists());
+    }
+
+    #[test]
+    fn a_collision_on_the_raw_suffixes_both_pair_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = candidate(1, &dir.path().join("a.jpg"));
+        a.current_raw_path = Some(dir.path().join("a.RAF"));
+        let b = candidate(2, &dir.path().join("photo.RAF"));
+        let planned = plan_moves(&[a, b], dir.path(), "", "photo");
+        assert_eq!(planned[0].new_path, dir.path().join("photo_1.jpg"));
+        assert_eq!(planned[0].new_raw_path, Some(dir.path().join("photo_1.RAF")));
+    }
+
+    #[test]
+    fn a_file_arriving_after_planning_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("a.jpg");
+        fs::write(&old, b"original").unwrap();
+        let planned = plan_moves(&[candidate(1, &old)], dir.path(), "", "photo");
+        let dest = &planned[0].new_path;
+        fs::write(dest, b"other").unwrap();
+        assert_eq!(execute_moves(&planned, |_, _| {}).failed, 1);
+        assert_eq!(fs::read(old).unwrap(), b"original");
+        assert_eq!(fs::read(dest).unwrap(), b"other");
     }
 
     #[test]

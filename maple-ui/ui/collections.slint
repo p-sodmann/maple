@@ -234,6 +234,7 @@ export component CollectionsPage inherits Rectangle {
 
     // ── Data pushed from Rust ──────────────────────────────────────
     in property <[CollectionEntry]> collections;
+    in property <bool> read-failed: false;
     in property <[CollectionGalleryItem]> gallery-items;
     // Id of the collection the Library grid is currently filtered to (-1 =
     // none) — highlights that card so it's clear which collection you're
@@ -313,7 +314,7 @@ export component CollectionsPage inherits Rectangle {
                         font-weight: 700;
                         letter-spacing: -0.2px;
                     }
-                    Text {
+                    if !root.read-failed: Text {
                         text: root.collections.length == 1
                             ? "1 collection"
                             : root.collections.length + " collections";
@@ -360,7 +361,7 @@ export component CollectionsPage inherits Rectangle {
             }
         }
 
-        if root.gallery-items.length == 0: Rectangle {
+        if root.gallery-items.length == 0 && !root.read-failed: Rectangle {
             vertical-stretch: 1;
             VerticalLayout {
                 alignment: center;
@@ -471,7 +472,7 @@ export component CollectionsPage inherits Rectangle {
                                 font-weight: 700;
                                 letter-spacing: -0.2px;
                             }
-                            Text {
+                            if !root.read-failed: Text {
                                 text: root.collections.length == 1
                                     ? "1 collection"
                                     : root.collections.length + " collections";
@@ -637,13 +638,12 @@ export component CollectionsPage inherits Rectangle {
                                 }
                             }
                             clicked => {
-                                root.selected-id = coll.id;
                                 root.renaming = false;
                                 root.collection-selected(coll.id);
                             }
                         }
 
-                        if root.collections.length == 0: Rectangle {
+                        if root.collections.length == 0 && !root.read-failed: Rectangle {
                             height: 60px;
                             Text {
                                 text: "No collections yet";
@@ -875,7 +875,7 @@ export component CollectionsPage inherits Rectangle {
             }
 
             // ── Empty / no-selection state ─────────────────────────
-            if root.selected-id < 0 || root.sel-name == "": Rectangle {
+            if (root.selected-id < 0 || root.sel-name == "") && !root.read-failed: Rectangle {
                 width: 100%;
                 height: 100%;
                 VerticalLayout {

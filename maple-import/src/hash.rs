@@ -4,7 +4,7 @@
 //! in [`maple_state::SeenSet`].  A 32-byte hash makes collisions
 //! cryptographically implausible (2⁻²⁵⁶ per pair).
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// Compute the full 32-byte BLAKE3 hash of the file at `path`.
@@ -12,17 +12,31 @@ use std::path::Path;
 /// Streams the file in 64 KiB chunks to avoid loading it entirely into
 /// memory.
 pub fn content_hash(path: &Path) -> anyhow::Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
+    Ok(copy_and_hash(file, io::sink())?.1)
+}
+
+/// Hash the exact bytes being staged, without a second pass over the card.
+pub(crate) fn copy_and_hash(
+    mut input: impl Read,
+    mut output: impl Write,
+) -> io::Result<(u64, [u8; 32])> {
+    let mut len = 0;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = match input.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if n == 0 {
             break;
         }
+        output.write_all(&buf[..n])?;
+        len += n as u64;
         hasher.update(&buf[..n]);
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok((len, *hasher.finalize().as_bytes()))
 }
 
 /// Hash bytes already in memory.

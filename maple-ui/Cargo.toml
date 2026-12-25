@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+maple-app = { path = "../maple-app", default-features = false }
 maple-state = { path = "../maple-state" }
 maple-import = { path = "../maple-import" }
 maple-db = { path = "../maple-db", default-features = false }
@@ -37,5 +38,5 @@ harness = false
 
 [features]
 default = ["cpu"]
-cpu = ["maple-db/cpu", "maple-sync/cpu"]
-gpu = ["maple-db/gpu", "maple-sync/gpu"]
+cpu = ["maple-app/cpu", "maple-db/cpu", "maple-sync/cpu"]
+gpu = ["maple-app/gpu", "maple-db/gpu", "maple-sync/gpu"]

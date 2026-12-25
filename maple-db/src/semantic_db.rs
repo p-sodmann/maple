@@ -185,8 +185,7 @@ impl Database {
                     row.get::<_, String>(2)?,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -209,17 +208,10 @@ impl Database {
             ""
         };
         let sql = format!(
-            "SELECT i.id, i.path, i.added_at, i.status,
-                    i.filename, i.taken_at, i.make, i.model, i.lens,
-                    i.focal_length, i.aperture, i.iso,
-                    i.width, i.height, i.orientation, i.raw_path, i.hash,
-                    i.stack_id,
-                    CASE WHEN i.stack_id IS NOT NULL THEN
-                        (SELECT COUNT(*) FROM images sc
-                         WHERE sc.stack_id = i.stack_id AND sc.status = 'present')
-                    ELSE NULL END AS stack_size
+            "SELECT {columns}
              FROM images i
-             WHERE i.id IN ({placeholders}) AND i.status = 'present'{coll_clause}"
+             WHERE i.id IN ({placeholders}) AND i.status = 'present'{coll_clause}",
+            columns = crate::listing::IMAGE_COLUMNS,
         );
 
         let mut sql_params: Vec<Value> = ids.iter().map(|id| Value::Integer(*id)).collect();
@@ -230,8 +222,7 @@ impl Database {
         let mut stmt = self.conn.prepare(&sql)?;
         let fetched: Vec<LibraryImage> = stmt
             .query_map(rusqlite::params_from_iter(sql_params), crate::row_to_library_image)?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
 
         // Reorder to match `ids`.
         let mut by_id: std::collections::HashMap<i64, LibraryImage> =

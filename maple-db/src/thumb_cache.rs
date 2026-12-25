@@ -9,15 +9,16 @@
 //!   `face_detections.id` (big-endian `i64`). Overwritten in place when the
 //!   representative face changes.
 //! - `covers` — a collection's representative (cover) image crop, keyed by
-//!   `collections.id` (big-endian `i64`). Same overwrite-in-place behaviour.
+//!   `collections.id` (big-endian `i64`). The value includes the representative
+//!   image ID so changing covers invalidates the old pixels across restarts.
 //!
-//! All values are lossy WebP bytes.
+//! All images are lossy WebP bytes.
 //!
 //! `redb` is a pure-Rust embedded key-value store that grows the backing file
 //! on demand — no upfront map-size reservation, no unsafe resize, and no
 //! Windows pre-allocation issues (P2 fix replacing the previous LMDB backend).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableDatabase, TableDefinition};
 
@@ -29,6 +30,7 @@ const ALL_TABLES: [TableDefinition<&[u8], &[u8]>; 3] = [THUMBS, FACE_CROPS, COVE
 
 pub struct ThumbnailCache {
     db: Database,
+    directory: Option<PathBuf>,
 }
 
 impl ThumbnailCache {
@@ -50,6 +52,22 @@ impl ThumbnailCache {
             }
             other => other?,
         };
+        Self::initialize(db, Some(dir.to_owned()))
+    }
+
+    /// An isolated fallback for a library whose cache folder is unavailable.
+    /// The OS removes this file when the last handle closes.
+    pub fn temporary() -> anyhow::Result<Self> {
+        let db = Database::builder().create_file(tempfile::tempfile()?)?;
+        Self::initialize(db, None)
+    }
+
+    /// Directory used by this live cache, or None for a temporary file.
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
+    fn initialize(db: Database, directory: Option<PathBuf>) -> anyhow::Result<Self> {
         {
             let wtxn = db.begin_write()?;
             for table in ALL_TABLES {
@@ -57,7 +75,7 @@ impl ThumbnailCache {
             }
             wtxn.commit()?;
         }
-        Ok(Self { db })
+        Ok(Self { db, directory })
     }
 
     // ── Generic table access (DRY core shared by all three tables) ────
@@ -125,14 +143,17 @@ impl ThumbnailCache {
 
     // ── Collection representative (cover) image crops (collection-id keyed) ──
 
-    /// Return the cached WebP bytes for a collection's cover crop.
-    pub fn get_cover(&self, collection_id: i64) -> Option<Vec<u8>> {
-        self.get_table(COVERS, &collection_id.to_be_bytes())
+    /// Legacy entries start with the WebP RIFF header and miss on first use.
+    pub fn get_cover(&self, collection_id: i64, image_id: i64) -> Option<Vec<u8>> {
+        let bytes = self.get_table(COVERS, &collection_id.to_be_bytes())?;
+        let tagged = bytes.strip_prefix(b"MC01")?;
+        tagged.strip_prefix(&image_id.to_be_bytes()).map(<[u8]>::to_vec)
     }
 
-    /// Store a cover crop's WebP bytes, keyed by `collection_id`.
-    pub fn insert_cover(&self, collection_id: i64, webp: &[u8]) -> anyhow::Result<()> {
-        self.put_table(COVERS, &collection_id.to_be_bytes(), webp)
+    /// Keep a single crop per collection, even as the representative changes.
+    pub fn insert_cover(&self, collection_id: i64, image_id: i64, webp: &[u8]) -> anyhow::Result<()> {
+        let tagged = [b"MC01".as_slice(), &image_id.to_be_bytes(), webp].concat();
+        self.put_table(COVERS, &collection_id.to_be_bytes(), &tagged)
     }
 
     /// Remove a cached cover crop (no-op if not present). Called when a
@@ -213,6 +234,44 @@ mod tests {
     }
 
     #[test]
+    fn clearing_shared_cache_preserves_other_files_and_new_writes_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = dir.path().join("notes.txt");
+        std::fs::write(&unrelated, b"keep me").unwrap();
+        let cache = std::sync::Arc::new(ThumbnailCache::open(dir.path()).unwrap());
+        assert_eq!(cache.directory(), Some(dir.path()));
+        cache.insert(&hash(1), b"old").unwrap();
+        cache.insert_face_crop(2, b"face").unwrap();
+        cache.insert_cover(3, 4, b"cover").unwrap();
+
+        let settings = cache.clone();
+        settings.clear().unwrap();
+        drop(settings);
+        assert!(cache.get(&hash(1)).is_none());
+        cache.insert(&hash(5), b"new").unwrap();
+        drop(cache);
+
+        let reopened = ThumbnailCache::open(dir.path()).unwrap();
+        assert!(reopened.get(&hash(1)).is_none());
+        assert!(reopened.get_face_crop(2).is_none());
+        assert!(reopened.get_cover(3, 4).is_none());
+        assert_eq!(reopened.get(&hash(5)).unwrap(), b"new");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn temporary_caches_do_not_share_library_specific_entries() {
+        let a = ThumbnailCache::temporary().unwrap();
+        let b = ThumbnailCache::temporary().unwrap();
+        assert!(a.directory().is_none());
+        a.insert_face_crop(7, b"first").unwrap();
+        assert!(b.get_face_crop(7).is_none());
+        b.insert_face_crop(7, b"second").unwrap();
+        a.clear().unwrap();
+        assert_eq!(b.get_face_crop(7).unwrap(), b"second");
+    }
+
+    #[test]
     fn clear_empties_cache() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ThumbnailCache::open(dir.path()).unwrap();
@@ -257,20 +316,22 @@ mod tests {
     fn cover_roundtrip_and_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ThumbnailCache::open(dir.path()).unwrap();
-        assert!(cache.get_cover(7).is_none());
-        cache.insert_cover(7, b"cover-v1").unwrap();
-        assert_eq!(cache.get_cover(7).unwrap(), b"cover-v1");
-        cache.insert_cover(7, b"cover-v2").unwrap();
-        assert_eq!(cache.get_cover(7).unwrap(), b"cover-v2");
+        assert!(cache.get_cover(7, 21).is_none());
+        cache.insert_cover(7, 21, b"cover-v1").unwrap();
+        assert_eq!(cache.get_cover(7, 21).unwrap(), b"cover-v1");
+        assert!(cache.get_cover(7, 22).is_none());
+        cache.insert_cover(7, 22, b"cover-v2").unwrap();
+        assert_eq!(cache.get_cover(7, 22).unwrap(), b"cover-v2");
+        assert!(cache.get_cover(7, 21).is_none());
     }
 
     #[test]
     fn cover_remove() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ThumbnailCache::open(dir.path()).unwrap();
-        cache.insert_cover(1, b"data").unwrap();
+        cache.insert_cover(1, 21, b"data").unwrap();
         cache.remove_cover(1).unwrap();
-        assert!(cache.get_cover(1).is_none());
+        assert!(cache.get_cover(1, 21).is_none());
     }
 
     #[test]
@@ -281,10 +342,10 @@ mod tests {
         let cache = ThumbnailCache::open(dir.path()).unwrap();
         cache.insert(&hash(9), b"thumb").unwrap();
         cache.insert_face_crop(9, b"face").unwrap();
-        cache.insert_cover(9, b"cover").unwrap();
+        cache.insert_cover(9, 21, b"cover").unwrap();
         assert_eq!(cache.get(&hash(9)).unwrap(), b"thumb");
         assert_eq!(cache.get_face_crop(9).unwrap(), b"face");
-        assert_eq!(cache.get_cover(9).unwrap(), b"cover");
+        assert_eq!(cache.get_cover(9, 21).unwrap(), b"cover");
     }
 
     #[test]
@@ -292,10 +353,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = ThumbnailCache::open(dir.path()).unwrap();
         cache.insert_face_crop(1, b"face").unwrap();
-        cache.insert_cover(1, b"cover").unwrap();
+        cache.insert_cover(1, 21, b"cover").unwrap();
         cache.clear().unwrap();
         assert!(cache.get_face_crop(1).is_none());
-        assert!(cache.get_cover(1).is_none());
+        assert!(cache.get_cover(1, 21).is_none());
     }
 
     #[test]

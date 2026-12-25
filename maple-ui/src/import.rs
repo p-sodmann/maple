@@ -20,7 +20,9 @@ use maple_import::Signature;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::import_previews::{PhotoRef, PreviewMsg, PreviewService, Retained};
-use crate::services::import::{insert_imported_images, ImportEntry};
+use maple_app::import::{CopyReport, CopyTarget};
+use maple_import::Budgeted;
+use maple_app::session::{CopyChanges, CopyGroup, CopyOutcome, CopyPlan, CopySession, PhotoId, SelectionUpdate};
 use crate::thumbnail;
 use crate::{ImportItem, ImportWindow};
 
@@ -159,6 +161,8 @@ impl Readable {
 /// Read-only for the whole scan, so it travels as a bare `Arc` — nothing
 /// mutates it and there is nothing for a lock to protect.
 struct PriorDecisions {
+    /// A failed identity check overrides a cache hit on size and timestamp.
+    refresh: HashSet<PathBuf>,
     imported: maple_state::SeenSet,
     skipped: maple_state::SeenSet,
 }
@@ -200,14 +204,7 @@ enum CopyMsg {
         done: usize,
         total: usize,
     },
-    Done {
-        copied: usize,
-        failed: usize,
-        /// Where each copied source file actually landed. The library DB must
-        /// record destination paths — inserting the source path would store an
-        /// SD-card path that vanishes when the card is ejected.
-        dest_by_source: HashMap<PathBuf, PathBuf>,
-    },
+    Done(CopyReport),
     Error(String),
 }
 
@@ -356,6 +353,8 @@ struct ImportCtx {
     /// without re-scanning would otherwise write the *previous* card's
     /// verdicts into the new one's record.
     scanned_source: Rc<RefCell<PathBuf>>,
+    /// Sources that failed copy verification must be opened on the next scan.
+    rescan: Rc<RefCell<HashSet<PathBuf>>>,
     /// Persistent model, mutated in place via `set_row_data` for single-row
     /// changes (selection toggle, thumb arriving, rotate, …) instead of being
     /// replaced wholesale. Swapping in a brand-new `VecModel` on every click
@@ -446,6 +445,7 @@ struct ImportCtx {
     /// Timer slots for the in-flight background jobs. Each holds its poller
     /// alive for as long as the job it drains can still report back.
     scan_timer: Rc<RefCell<Option<Timer>>>,
+    copy_session: Rc<RefCell<CopySession>>,
     copy_timer: Rc<RefCell<Option<Timer>>>,
     copy_done_timer: Rc<RefCell<Option<Timer>>>,
     rotate_timer: Rc<RefCell<Option<Timer>>>,
@@ -454,6 +454,17 @@ struct ImportCtx {
 struct Import {
     window: ImportWindow,
     ctx: ImportCtx,
+}
+
+/// Ask a running copy to stop after its current file, at application exit.
+/// The copy worker still records what it copied; `background::shutdown`
+/// waits for it.
+pub fn cancel_copy() {
+    IMPORT.with(|cell| {
+        if let Some(import) = cell.borrow().as_ref() {
+            import.ctx.copy_session.borrow().cancel();
+        }
+    });
 }
 
 /// Find the burst group (if any) that `idx` belongs to.
@@ -486,6 +497,10 @@ pub fn open_with_source(db: Arc<Mutex<maple_db::Database>>, source_path: std::pa
         let guard = cell.borrow();
         if let Some(imp) = guard.as_ref() {
             imp.window.set_dark(is_dark);
+            if imp.window.get_copying() {
+                let _ = imp.window.show();
+                return;
+            }
             // Pre-set the source path then trigger a scan if one was provided.
             if !source_path.as_os_str().is_empty() {
                 let s = source_path.to_string_lossy().into_owned();
@@ -521,6 +536,10 @@ pub fn open_with_device(
         let guard = cell.borrow();
         if let Some(imp) = guard.as_ref() {
             imp.window.set_dark(is_dark);
+            if imp.window.get_copying() {
+                let _ = imp.window.show();
+                return;
+            }
             imp.window.set_source_path(SharedString::from(device.name.as_str()));
             *imp.ctx.source.borrow_mut() = crate::device_source::staging_root(&device);
             *imp.ctx.device.borrow_mut() = Some(device);
@@ -574,6 +593,7 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<Import, slint::PlatformEr
         preview_window: Rc::new(Cell::new((0, 0, 0))),
         preview_timer: Rc::new(RefCell::new(None)),
         scanned_source: Rc::new(RefCell::new(PathBuf::new())),
+        rescan: Rc::default(),
         model,
         preview_shown_idx: Rc::new(Cell::new(None)),
         scanned_count: Rc::new(Cell::new(0)),
@@ -596,6 +616,7 @@ fn build(db: Arc<Mutex<maple_db::Database>>) -> Result<Import, slint::PlatformEr
         brush: Rc::new(RefCell::new(Vec::new())),
         brushed: Rc::new(RefCell::new(HashMap::new())),
         scan_timer: Rc::new(RefCell::new(None)),
+        copy_session: Rc::default(),
         copy_timer: Rc::new(RefCell::new(None)),
         copy_done_timer: Rc::new(RefCell::new(None)),
         rotate_timer: Rc::new(RefCell::new(None)),
@@ -714,6 +735,9 @@ fn wire_scan(window: &ImportWindow, ctx: &ImportCtx) {
         let ctx = ctx.clone();
         move || {
             let Some(w) = ctx.window.upgrade() else { return };
+            if w.get_copying() {
+                return;
+            }
             let src = ctx.source.borrow().clone();
             if src.as_os_str().is_empty() {
                 return;
@@ -722,6 +746,7 @@ fn wire_scan(window: &ImportWindow, ctx: &ImportCtx) {
             // Reset state.
             ctx.entries.borrow_mut().clear();
             ctx.selected.borrow_mut().clear();
+            ctx.brushed.borrow_mut().clear();
             ctx.groups.borrow_mut().clear();
             ctx.current.set(0);
             ctx.preview_shown_idx.set(None);
@@ -751,6 +776,7 @@ fn wire_scan(window: &ImportWindow, ctx: &ImportCtx) {
             // are only the fallback for a source that carries none (see
             // `SeenSet::load_for_source`).
             let prior = Arc::new(PriorDecisions {
+                refresh: ctx.rescan.borrow_mut().extract_if(|p| p.starts_with(&src)).collect(),
                 imported: maple_state::SeenSet::load_for_source(
                     &src, &library_dir, maple_state::Record::Imported,
                 ),
@@ -1165,6 +1191,7 @@ fn read_one(
     // against the read it saves.
     let cached = key
         .as_ref()
+        .filter(|_| !prior.refresh.contains(&path))
         .and_then(|k| cache.lock().ok().and_then(|c| c.get(k).cloned()));
 
     if let Some(maple_import::CachedPreview { content_hash, taken, webp }) = cached {
@@ -1181,9 +1208,12 @@ fn read_one(
         };
     }
 
+    // One count per medium, shared with preview recovery and any later scan
+    // of the same card, so the threads a wedged card strands stay bounded.
+    let limit = maple_import::StallLimit::for_medium(root);
     let Read { hash, bytes, readable } = match medium {
-        Medium::Folder => read_with_budget(&path, budget),
-        Medium::Device(staging) => read_from_device(staging, &path, budget),
+        Medium::Folder => read_with_budget(&path, budget, &limit),
+        Medium::Device(staging) => read_from_device(staging, &path, budget, &limit),
     };
 
     // A photo we could not hash has no history to look up, and `SeenSet`
@@ -1262,10 +1292,11 @@ fn read_from_device(
     staging: &crate::device_source::Staging,
     path: &Path,
     budget: Duration,
+    limit: &maple_import::StallLimit,
 ) -> Read {
     if maple_import::is_raw_format(path) {
         return match staging.ensure_local(path, budget) {
-            Ok(()) => read_with_budget(path, budget),
+            Ok(()) => read_with_budget(path, budget, limit),
             Err(e) => {
                 tracing::warn!(target: "maple::import::unreadable", "{e:#}");
                 Read { hash: None, bytes: None, readable: Readable::NoPreview }
@@ -1301,14 +1332,17 @@ struct Read {
 /// The read runs on its own thread so that abandoning it is possible at
 /// all: a thread blocked on a card that has stopped answering cannot be
 /// cancelled, only outlived. A timed-out thread is left to finish on its
-/// own and its result discarded.
+/// own and its result discarded. `limit` bounds how many of those a medium
+/// may accumulate; past it the read is not attempted and the photo is
+/// reported as timed out at once, instead of each one waiting its budget
+/// behind a card that is already wedged.
 ///
 /// The budget is a parameter rather than read from settings here so a test
 /// can prove the walk-away actually happens without waiting the configured
 /// timeout to do it.
-fn read_with_budget(path: &Path, budget: Duration) -> Read {
+fn read_with_budget(path: &Path, budget: Duration, limit: &maple_import::StallLimit) -> Read {
     let started = std::time::Instant::now();
-    let outcome = within_budget(budget, {
+    let outcome = limit.run(budget, {
         let path = path.to_path_buf();
         move || {
             // For an ordinary image these are the file's own bytes, so the
@@ -1325,10 +1359,10 @@ fn read_with_budget(path: &Path, budget: Duration) -> Read {
     });
 
     match outcome {
-        Some((hash, Some(bytes))) => {
+        Budgeted::Done((hash, Some(bytes))) => {
             Read { hash, bytes: Some(bytes), readable: Readable::Yes }
         }
-        Some((hash, None)) => {
+        Budgeted::Done((hash, None)) => {
             tracing::warn!(
                 target: "maple::import::unreadable",
                 "unreadable after {:?}: {}",
@@ -1337,7 +1371,16 @@ fn read_with_budget(path: &Path, budget: Duration) -> Read {
             );
             Read { hash, bytes: None, readable: Readable::NoPreview }
         }
-        None => {
+        Budgeted::Saturated => {
+            tracing::warn!(
+                target: "maple::import::unreadable",
+                "NOT READ: {} earlier reads of this medium never returned: {}",
+                limit.outstanding(),
+                path.display()
+            );
+            Read { hash: None, bytes: None, readable: Readable::TimedOut }
+        }
+        Budgeted::TimedOut => {
             // The one the user goes hunting for: full path, not just the
             // filename, because two cards can hold the same DSCF0042.RAF.
             tracing::warn!(
@@ -1357,32 +1400,21 @@ fn read_with_budget(path: &Path, budget: Duration) -> Read {
 /// The file itself for an ordinary image, a raw's embedded preview for a
 /// raw. Shared with `import_previews`, which re-reads a photo whose preview
 /// was evicted and whose WebP copy is gone too.
-pub(crate) fn read_preview_bytes(path: &Path, budget: Duration) -> Option<Vec<u8>> {
-    within_budget(budget, {
-        let path = path.to_path_buf();
-        move || {
-            crate::device_source::ensure_local(&path).ok()?;
-            maple_import::loadable_image_bytes(&path).ok()
-        }
-    })
-    .flatten()
-}
-
-/// Run `work` on its own thread and stop waiting for it after `budget`.
-///
-/// A thread blocked on a card that has stopped answering cannot be
-/// cancelled, only outlived: on a timeout the thread is left to finish on
-/// its own and its result discarded. The same trade `image_loader.rs` makes
-/// for the detail view.
-fn within_budget<T: Send + 'static>(
+pub(crate) fn read_preview_bytes(
+    path: &Path,
     budget: Duration,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    rx.recv_timeout(budget).ok()
+    limit: &maple_import::StallLimit,
+) -> Option<Vec<u8>> {
+    limit
+        .run(budget, {
+            let path = path.to_path_buf();
+            move || {
+                crate::device_source::ensure_local(&path).ok()?;
+                maple_import::loadable_image_bytes(&path).ok()
+            }
+        })
+        .done()
+        .flatten()
 }
 
 /// Turn one photo into its canonical preview, the metadata row the UI
@@ -1681,6 +1713,7 @@ fn apply_scan_listing(w: &ImportWindow, ctx: &ImportCtx, photos: Vec<PhotoRef>) 
     *ctx.previews.borrow_mut() = Some(PreviewService::start(
         Arc::new(photos),
         tuning.read_timeout(),
+        maple_import::StallLimit::for_medium(&ctx.scanned_source.borrow()),
         tuning.decoders(),
         tx,
     ));
@@ -1968,7 +2001,11 @@ fn finish_scan(w: &ImportWindow, ctx: &ImportCtx) {
 
     w.set_scanning(false);
     let quality = report_scan_quality(&ctx.entries.borrow());
-    w.set_status_text(scan_status_text(n, quality).into());
+    // Copy can finish while the scan progress bar still hides its status.
+    let source = ctx.scanned_source.borrow();
+    if !ctx.rescan.borrow().iter().any(|path| path.starts_with(source.as_path())) {
+        w.set_status_text(scan_status_text(n, quality).into());
+    }
     // Bulk reset — happens once when the scan finishes, not on every
     // click. This is also the point at which every entry's `decided_before`
     // is finally known, so it is where "Hide old images" can first take
@@ -2178,6 +2215,7 @@ fn wire_browse(window: &ImportWindow, ctx: &ImportCtx) {
             // on screen — `current` alone isn't enough, since it defaults to
             // 0 before anything has ever been previewed.
             let already_shown = ctx.preview_shown_idx.get() == Some(idx);
+            ctx.copy_session.borrow_mut().selection_changed(&ctx.entries.borrow()[idx].path);
             let marked = {
                 let mut sel = ctx.selected.borrow_mut();
                 if sel.contains(&idx) {
@@ -2481,8 +2519,10 @@ fn show_preview(w: &ImportWindow, ctx: &ImportCtx, idx: usize) {
         std::thread::spawn(move || {
             // On a phone the original is fetched now — the scan only ever
             // held it in memory. A no-op for a folder.
-            let result = crate::device_source::ensure_local(&path)
-                .and_then(|()| thumbnail::render_to_rgb(&path, 1200));
+            let result = maple_import::read_metrics::measure(|| {
+                crate::device_source::ensure_local(&path)
+                    .and_then(|()| thumbnail::render_to_rgb(&path, 1200))
+            });
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(w) = w_weak.upgrade() else { return };
                 // This render describes the whole photo at fit. Two things
@@ -3546,6 +3586,9 @@ fn finish_verdict(
     w.set_copy_done(false);
     w.set_selected_count(ctx.selected.borrow().len() as i32);
     for idx in touched {
+        if let Some(entry) = ctx.entries.borrow().get(idx) {
+            ctx.copy_session.borrow_mut().selection_changed(&entry.path);
+        }
         update_row(
             &ctx.model,
             &ctx.entries.borrow(),
@@ -3796,24 +3839,24 @@ fn wire_tags(window: &ImportWindow, ctx: &ImportCtx) {
 
 // ── Copy selected ─────────────────────────────────────────────────
 
-/// Per-run values the copy drain needs alongside the shared [`ImportCtx`].
-struct CopyRun {
-    /// The selected entries, ascending — the rows to mark imported.
-    sel_indices: Vec<usize>,
-    /// Root of the medium these photos came off — where the imported
-    /// record is written back.
-    source: PathBuf,
-    library_dir: PathBuf,
-    algorithm_key: String,
-}
-
 fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
+    // Closing either way leaves the worker running. Only this action cancels.
+    window.on_cancel_copy({
+        let ctx = ctx.clone();
+        move || {
+            ctx.copy_session.borrow().cancel();
+            if let Some(w) = ctx.window.upgrade() {
+                w.set_cancelling(true);
+                w.set_status_text("Cancelling after the current file…".into());
+            }
+        }
+    });
     window.on_copy_selected({
         let ctx = ctx.clone();
         move || {
             let Some(w) = ctx.window.upgrade() else { return };
-            let sel = ctx.selected.borrow().clone();
-            if sel.is_empty() {
+            let sel = ctx.selected.borrow();
+            if sel.is_empty() || w.get_copying() || w.get_rotating() {
                 return;
             }
             let dst = ctx.dest.borrow().clone();
@@ -3823,7 +3866,6 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
             }
             let src = ctx.scanned_source.borrow().clone();
 
-            w.set_copying(true);
             w.set_copy_done(false);
             w.set_status_text("Copying…".into());
 
@@ -3833,29 +3875,46 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
 
             let copy_mode = copy_mode_from_index(w.get_copy_mode());
 
-            let mut sel_indices: Vec<usize> = sel.iter().copied().collect();
-            sel_indices.sort_unstable();
-            let sources = copy_sources(&ctx.entries.borrow(), &sel_indices, copy_mode);
+            let plan = copy_plan(&ctx.entries.borrow(), &sel, &ctx.brushed.borrow(), copy_mode);
+            // The listing arrives before the hashes. A placeholder must not
+            // become a durable identity while its hash is still on the way.
+            if w.get_scanning() && plan.groups.iter().any(|g| g.id.hash == [0; 32]) {
+                w.set_status_text("Waiting for the selected photos to be scanned. Try again shortly.".into());
+                return;
+            }
+            let Some(cancel) = ctx.copy_session.borrow_mut().begin(&plan) else {
+                w.set_status_text("No files match the selected copy mode.".into());
+                return;
+            };
+            w.set_copying(true);
 
             // Held by the copy thread for as long as it runs, so closing
             // the window mid-copy cannot delete staged originals out from
             // under it.
             let staging = crate::device_source::active().filter(|s| s.root() == src.as_path());
 
-            let run = CopyRun {
-                sel_indices,
+            let target = CopyTarget {
                 source: src,
-                library_dir: settings.library_dir.clone(),
-                algorithm_key: settings.stacks.algorithm_key(),
+                library: settings.library_dir.clone(),
+                root: dst,
+                folder: folder_template,
+                filename: filename_template,
             };
-
+            let db = ctx.db.clone();
+            let algorithm_key = settings.stacks.algorithm_key();
             let (tx, rx) = mpsc::channel::<CopyMsg>();
-            let dst2 = dst.clone();
-            std::thread::spawn(move || {
+            // Owned by the application, not the window: closing the window
+            // leaves the copy running, and exit waits for it. Exit cancels it
+            // through the session (`cancel_copy`), so the stop signal itself
+            // is not needed here.
+            let spawned = crate::background::spawn("maple-import-copy", move |_stop| {
                 if let Some(staging) = &staging {
                     let device = staging.device().name.clone();
-                    let total = sources.len();
-                    for (done, path) in sources.iter().enumerate() {
+                    let total = plan.sources().count();
+                    for (done, path) in plan.sources().enumerate() {
+                        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let _ = tx.send(CopyMsg::Fetching { done, total, device: device.clone() });
                         // A failure is left for the copy to count: it finds
                         // no file and reports it with the others.
@@ -3866,28 +3925,26 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
                         }
                     }
                 }
-                let result = maple_import::copy_images(
-                    &sources,
-                    &dst2,
-                    &folder_template,
-                    &filename_template,
+                let result = target.execute(
+                    &db, plan, &algorithm_key, &cancel,
                     |done, total| {
                         let _ = tx.send(CopyMsg::Progress { done, total });
                     },
                 );
                 match result {
                     Ok(summary) => {
-                        let _ = tx.send(CopyMsg::Done {
-                            copied: summary.copied,
-                            failed: summary.failed,
-                            dest_by_source: summary.destination_map(),
-                        });
+                        let _ = tx.send(CopyMsg::Done(summary));
                     }
                     Err(e) => {
                         let _ = tx.send(CopyMsg::Error(e.to_string()));
                     }
                 }
             });
+            // A failed spawn drops the sender, which the poller below reports
+            // as a worker that stopped unexpectedly.
+            if let Err(e) = spawned {
+                tracing::error!("cannot start the copy worker: {e}");
+            }
 
             let ctx2 = ctx.clone();
             let timer = Timer::default();
@@ -3899,33 +3956,32 @@ fn wire_copy(window: &ImportWindow, ctx: &ImportCtx) {
                     loop {
                         match rx.try_recv() {
                             Ok(CopyMsg::Fetching { done, total, device }) => {
-                                w.set_status_text(
-                                    format!("Downloading from {device}… {done} / {total}").into(),
-                                );
-                            }
-                            Ok(CopyMsg::Progress { done, total }) => {
-                                if total > 0 {
-                                    w.set_status_text(
-                                        format!("Copying… {done} / {total}").into(),
-                                    );
+                                if !w.get_cancelling() {
+                                    w.set_status_text(format!("Downloading from {device}… {done} / {total}").into());
                                 }
                             }
-                            Ok(CopyMsg::Done {
-                                copied,
-                                failed,
-                                dest_by_source,
-                            }) => {
-                                finish_copy(&w, &ctx2, &run, copied, failed, &dest_by_source);
-                                return;
-                            }
-                            Ok(CopyMsg::Error(e)) => {
-                                w.set_copying(false);
-                                w.set_status_text(format!("Copy error: {e}").into());
-                                return;
+                            Ok(CopyMsg::Progress { done, total }) => {
+                                if total > 0 && !w.get_cancelling() {
+                                    w.set_status_text(format!("Copying… {done} / {total}").into());
+                                }
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
+                            terminal => {
+                                if let Some(timer) = ctx2.copy_timer.borrow().as_ref() {
+                                    timer.stop();
+                                }
+                                w.set_cancelling(false);
                                 w.set_copying(false);
+                                if let Ok(CopyMsg::Done(report)) = terminal {
+                                    finish_copy(&w, &ctx2, report);
+                                } else {
+                                    ctx2.copy_session.borrow_mut().worker_failed();
+                                    let error = match terminal {
+                                        Ok(CopyMsg::Error(message)) => message,
+                                        _ => "The copy worker stopped unexpectedly.".to_owned(),
+                                    };
+                                    w.set_status_text(format!("Copy error: {error}").into());
+                                }
                                 return;
                             }
                         }
@@ -4001,122 +4057,76 @@ fn record_on_medium(
     }
 }
 
-/// Flatten the selected entries into the file list to hand `copy_images`.
-fn copy_sources(
+/// Take a snapshot in scan order. No row index crosses the worker boundary.
+fn copy_plan(
     entries: &[Entry],
-    sel_indices: &[usize],
-    copy_mode: maple_import::CopyMode,
-) -> Vec<PathBuf> {
-    let mut sources: Vec<PathBuf> = Vec::new();
-    for &i in sel_indices {
-        if let Some(e) = entries.get(i) {
-            let group = maple_import::ImageGroup {
-                display: maple_import::ImageFile {
-                    path: e.path.clone(),
-                    size: 0,
-                },
-                companions: e
-                    .companions
-                    .iter()
-                    .map(|p| maple_import::ImageFile { path: p.clone(), size: 0 })
-                    .collect(),
-            };
-            for p in group.paths_for_copy(copy_mode) {
-                sources.push(p);
-            }
-        }
-    }
-    sources
+    selected: &HashSet<usize>,
+    brushed: &HashMap<usize, Vec<i64>>,
+    mode: maple_import::CopyMode,
+) -> CopyPlan {
+    let groups = entries.iter().enumerate()
+        .filter(|(index, _)| selected.contains(index))
+        .map(|(index, e)| CopyGroup::new(
+            PhotoId { path: e.path.clone(), hash: e.content_hash },
+            &e.companions,
+            e.embedding.clone(),
+            brushed.get(&index).cloned().unwrap_or_default(),
+            mode,
+        )).collect();
+    CopyPlan { groups }
 }
 
-/// The copy finished — record the imported photos and flash the button.
-///
-/// `dest_by_source` maps each source file to where it landed; entries whose
-/// display file is absent from it were either not copied (a `RawOnly` run) or
-/// failed, and are left for the library scanner to discover on its next pass.
-fn finish_copy(
-    w: &ImportWindow,
-    ctx: &ImportCtx,
-    run: &CopyRun,
-    copied: usize,
-    failed: usize,
-    dest_by_source: &HashMap<PathBuf, PathBuf>,
-) {
-    // Record the import on the medium it came off.
-    //
-    // Only the hashes copied *this run* go into `fresh`; the union with
-    // what is already on disk happens inside `merge_save_to_source`. That
-    // is what makes two importers running at once combine rather than
-    // clobber — the old load-modify-write here silently lost one of them.
-    {
-        let mut fresh = maple_state::SeenSet::new();
-        let mut ents = ctx.entries.borrow_mut();
-        for &i in &run.sel_indices {
-            if let Some(e) = ents.get_mut(i) {
-                e.is_imported = true;
-                fresh.insert(&e.content_hash);
-            }
+fn mark_copied(
+    changes: &CopyChanges,
+    entries: &mut [Entry],
+    selected: &mut HashSet<usize>,
+    brushed: &mut HashMap<usize, Vec<i64>>,
+) -> Vec<usize> {
+    let mut touched = Vec::new();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        let Some(update) = changes.imported(&entry.path, &entry.content_hash) else { continue };
+        entry.is_imported = true;
+        if update == SelectionUpdate::Consume {
+            selected.remove(&i);
+            brushed.remove(&i);
         }
-        drop(ents);
-        record_on_medium(
-            &fresh,
-            &run.source,
-            &run.library_dir,
-            maple_state::Record::Imported,
-        );
+        touched.push(i);
     }
-    // A copy ends a session's worth of triage, so the skips go down with it.
-    commit_skips(ctx);
-    // Insert display files into library DB, under the path they were copied
-    // to. `Entry::path` is the *source* path — an SD-card path that stops
-    // existing the moment the card is ejected.
-    let to_insert: Vec<ImportEntry> = {
-        let ents = ctx.entries.borrow();
-        let brushed = ctx.brushed.borrow();
-        run.sel_indices
-            .iter()
-            .filter_map(|&i| ents.get(i).map(|e| (i, e)))
-            .filter_map(|(i, e)| {
-                // No destination for the display file means it wasn't copied:
-                // either the copy failed, or this was a `RawOnly` run whose
-                // raw file the scanner will pick up and hash for itself.
-                // `content_hash` is the *display* file's hash, so pinning it
-                // to a raw file here would poison the thumbnail cache key.
-                let path = dest_by_source.get(&e.path)?.clone();
-                let raw_path = e
-                    .companions
-                    .iter()
-                    .find(|c| maple_import::is_raw_format(c))
-                    .and_then(|c| dest_by_source.get(c))
-                    .cloned();
-                Some(ImportEntry {
-                    path,
-                    raw_path,
-                    content_hash: e.content_hash,
-                    embedding: e.embedding.clone(),
-                    collections: brushed.get(&i).cloned().unwrap_or_default(),
-                })
-            })
-            .collect()
-    };
-    insert_imported_images(&ctx.db, &to_insert, &run.algorithm_key);
-    // Backfill EXIF for the records just inserted, and refresh the library
-    // grid once it has: an import is the one moment the user is *expecting*
-    // new photos to appear, and until now they only did on the next scan.
-    maple_db::spawn_metadata_filler(
-        ctx.db.clone(),
-        Some(Arc::new(|| {
-            let _ = slint::invoke_from_event_loop(crate::grid::request_reload);
-        })),
+    touched
+}
+
+fn finish_copy(w: &ImportWindow, ctx: &ImportCtx, report: CopyReport) {
+    let CopyReport { summary, errors, registered, outcomes } = report;
+    let skipped = outcomes.values().filter(|&&o| o == CopyOutcome::Skipped).count();
+    let cancelled = outcomes.values().any(|&o| o == CopyOutcome::Cancelled);
+    let changes = ctx.copy_session.borrow_mut().finish(outcomes);
+    let touched = mark_copied(
+        &changes,
+        &mut ctx.entries.borrow_mut(),
+        &mut ctx.selected.borrow_mut(),
+        &mut ctx.brushed.borrow_mut(),
     );
-    ctx.selected.borrow_mut().clear();
-    // These belong to the selection that was just consumed. The *brush*
-    // deliberately survives: "subsequent imports have the tag added" means
-    // the next pass keeps tagging until the user says otherwise.
-    ctx.brushed.borrow_mut().clear();
-    w.set_selected_count(0);
-    w.set_copying(false);
-    w.set_status_text(copy_status_text(copied, failed).into());
+    commit_skips(ctx);
+    if registered > 0 {
+        // The filler refreshes the grid once the new rows have EXIF metadata.
+        crate::background::fill_metadata();
+    }
+    w.set_selected_count(ctx.selected.borrow().len() as i32);
+    let mut status = copy_status_text(summary.copied, summary.failed);
+    if cancelled {
+        status.insert_str(0, "Cancelled. ");
+    }
+    if summary.reused > 0 {
+        status.push_str(&format!(", {} already copied", summary.reused));
+    }
+    if !errors.is_empty() {
+        status.push_str(&format!(", {} failed to register in library", errors.len()));
+    }
+    if skipped > 0 {
+        status.push_str(&format!(", {skipped} skipped by copy mode"));
+    }
+    add_rescan_advice(&mut status, &summary.results, &mut ctx.rescan.borrow_mut());
+    w.set_status_text(status.into());
     // Only the copied rows' selected/imported flags
     // changed — update those in place.
     {
@@ -4124,11 +4134,20 @@ fn finish_copy(
         let sel = ctx.selected.borrow();
         let ses = ctx.sessions.borrow();
         let vis = ctx.visible.borrow();
-        for &i in &run.sel_indices {
+        for i in touched {
             update_row(&ctx.model, &ents, &sel, &ses, &vis, i);
         }
     }
 
+    set_preview_state(w, ctx, ctx.current.get());
+    if cancelled
+        || summary.failed > 0
+        || skipped > 0
+        || !errors.is_empty()
+        || !ctx.selected.borrow().is_empty()
+    {
+        return;
+    }
     // Flash the button green, then revert to the
     // normal "Copy Selected" state.
     w.set_copy_done(true);
@@ -4146,9 +4165,27 @@ fn finish_copy(
     *ctx.copy_done_timer.borrow_mut() = Some(done_timer);
 }
 
+fn add_rescan_advice(
+    status: &mut String,
+    results: &[maple_import::CopyResult],
+    rescan: &mut HashSet<PathBuf>,
+) {
+    let mut changed = false;
+    for result in results {
+        if let maple_import::CopyResult::Rescan { source } = result {
+            rescan.insert(source.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        // The narrow status field elides the end of long messages.
+        status.insert_str(0, "Rescan to verify the source photos before retrying. ");
+    }
+}
+
 fn copy_status_text(copied: usize, failed: usize) -> String {
     if failed == 0 {
-        format!("Copied {copied} photo{}", if copied == 1 { "" } else { "s" })
+        format!("Copied {copied} file{}", if copied == 1 { "" } else { "s" })
     } else {
         format!("Copied {copied}, {failed} failed")
     }
@@ -4169,7 +4206,7 @@ fn wire_rotate(window: &ImportWindow, ctx: &ImportCtx) {
         let ctx = ctx.clone();
         move |clockwise| {
             let Some(w) = ctx.window.upgrade() else { return };
-            if w.get_rotating() {
+            if w.get_rotating() || w.get_copying() {
                 return;
             }
             let idx = ctx.current.get();
@@ -4866,8 +4903,8 @@ mod tests {
 
     #[test]
     fn copy_status_text_reports_failures_when_there_are_any() {
-        assert_eq!(copy_status_text(1, 0), "Copied 1 photo");
-        assert_eq!(copy_status_text(3, 0), "Copied 3 photos");
+        assert_eq!(copy_status_text(1, 0), "Copied 1 file");
+        assert_eq!(copy_status_text(3, 0), "Copied 3 files");
         assert_eq!(copy_status_text(3, 2), "Copied 3, 2 failed");
     }
 
@@ -4883,21 +4920,45 @@ mod tests {
     }
 
     #[test]
-    fn copy_sources_includes_companions_in_all_mode() {
+    fn copy_plan_includes_companions_in_all_mode() {
         let mut e = entry("/src/DSCF0001.JPG", None);
         e.companions = vec![PathBuf::from("/src/DSCF0001.RAF")];
         let entries = vec![e, entry("/src/other.jpg", None)];
 
-        let sources = copy_sources(&entries, &[0], maple_import::CopyMode::All);
-        assert_eq!(sources.len(), 2);
-        assert!(sources.contains(&PathBuf::from("/src/DSCF0001.JPG")));
-        assert!(sources.contains(&PathBuf::from("/src/DSCF0001.RAF")));
+        let plan = copy_plan(&entries, &HashSet::from([0]), &HashMap::new(), maple_import::CopyMode::All);
+        assert_eq!(plan.groups[0].paths, [PathBuf::from("/src/DSCF0001.JPG"), PathBuf::from("/src/DSCF0001.RAF")]);
     }
 
     #[test]
-    fn copy_sources_skips_out_of_range_indices() {
+    fn copy_plan_skips_out_of_range_indices() {
         let entries = vec![entry("/src/a.jpg", None)];
-        assert!(copy_sources(&entries, &[5], maple_import::CopyMode::All).is_empty());
+        let plan = copy_plan(&entries, &HashSet::from([5]), &HashMap::new(), maple_import::CopyMode::All);
+        assert!(plan.groups.is_empty());
+    }
+
+    #[test]
+    fn completions_follow_photos_after_reordering_and_preserve_new_tags() {
+        let mut entries = vec![entry("ok.jpg", None), entry("lost.jpg", None), entry("again.jpg", None)];
+        let mut selected = HashSet::from([0, 1, 2]);
+        let mut tags = HashMap::from([(0, vec![1]), (1, vec![2]), (2, vec![3])]);
+        let plan = copy_plan(&entries, &selected, &tags, maple_import::CopyMode::All);
+        let mut session = CopySession::default();
+        session.begin(&plan).unwrap();
+        entries.swap(0, 1);
+        tags.insert(0, vec![2]);
+        tags.insert(1, vec![1]);
+        session.selection_changed(&entries[2].path);
+        tags.insert(2, vec![4]);
+        let changes = session.finish(HashMap::from([
+            (plan.groups[0].id.clone(), CopyOutcome::Imported),
+            (plan.groups[1].id.clone(), CopyOutcome::Failed),
+            (plan.groups[2].id.clone(), CopyOutcome::Imported),
+        ]));
+        assert_eq!(mark_copied(&changes, &mut entries, &mut selected, &mut tags), [1, 2]);
+        assert!(!entries[0].is_imported);
+        assert!(entries[1].is_imported && entries[2].is_imported);
+        assert_eq!(selected, HashSet::from([0, 2]));
+        assert_eq!(tags, HashMap::from([(0, vec![2]), (2, vec![4])]));
     }
 
     // ── Model rows ────────────────────────────────────────────────
@@ -5377,7 +5438,7 @@ mod tests {
         let path = dir.path().join("a.png");
         write_png(&path);
 
-        let out = read_with_budget(&path, Duration::from_secs(30));
+        let out = read_with_budget(&path, Duration::from_secs(30), &maple_import::StallLimit::new(4));
         assert!(out.readable.ok());
         assert!(out.bytes.is_some());
         // One read serves both: the hash of the bytes handed to the decoder
@@ -5390,6 +5451,48 @@ mod tests {
     }
 
     #[test]
+    fn raw_display_verifies_the_full_file_even_when_a_preview_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        let mut raf = vec![0; 108];
+        raf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[84..88].copy_from_slice(&108u32.to_be_bytes());
+        raf[88..92].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&jpeg);
+        raf.extend_from_slice(b"sensor data");
+
+        for name in ["a.RAF", "b.CR3"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &raf).unwrap();
+            let read = read_with_budget(&path, Duration::from_secs(5), &maple_import::StallLimit::new(1));
+            if name == "a.RAF" {
+                assert_eq!(read.bytes.as_deref(), Some(jpeg.as_slice()));
+            } else {
+                assert!(read.bytes.is_none());
+            }
+            let hash = read.hash.unwrap();
+            assert_eq!(hash, maple_import::hash_bytes(&raf));
+            let report = maple_import::CopyBatch {
+                sources: std::slice::from_ref(&path),
+                destination: dst.path(),
+                folder_template: "",
+                filename_template: "{original}",
+                previous: &HashMap::new(),
+            }
+            .run_verified(
+                &HashMap::from([(path.as_path(), hash)]),
+                || false,
+                |_, _| Ok(()),
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!((report.copied, report.failed), (1, 0));
+            assert_eq!(std::fs::read(dst.path().join(name)).unwrap(), raf);
+        }
+    }
+
+    #[test]
     fn a_file_that_cannot_be_decoded_still_yields_its_hash() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("truncated.jpg");
@@ -5398,7 +5501,7 @@ mod tests {
         // The *read* succeeds — the bytes are there. Whether they decode is
         // a separate question, asked later and only for photos on screen
         // (see `import_previews`).
-        let out = read_with_budget(&path, Duration::from_secs(30));
+        let out = read_with_budget(&path, Duration::from_secs(30), &maple_import::StallLimit::new(4));
         assert!(out.hash.is_some());
         assert!(out.bytes.is_some());
         assert!(out.readable.ok());
@@ -5412,7 +5515,7 @@ mod tests {
         make_stalling_file(&path);
 
         let started = std::time::Instant::now();
-        let out = read_with_budget(&path, Duration::from_millis(150));
+        let out = read_with_budget(&path, Duration::from_millis(150), &maple_import::StallLimit::new(4));
         let waited = started.elapsed();
 
         assert_eq!(out.readable, Readable::TimedOut);
@@ -5423,6 +5526,46 @@ mod tests {
         );
         // The reader thread is still blocked in `open` and always will be.
         // Outliving it is the whole mechanism; there is nothing to join.
+    }
+
+    /// A card that wedges on every file must not cost a thread and a full
+    /// budget per photo. Past the limit, reads fail at once; when the card
+    /// answers again, the stranded threads end and reading resumes.
+    #[cfg(unix)]
+    #[test]
+    fn repeated_stalled_reads_are_bounded_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = maple_import::StallLimit::new(2);
+        let fifos: Vec<_> = (0..6)
+            .map(|i| {
+                let path = dir.path().join(format!("stall{i}.jpg"));
+                make_stalling_file(&path);
+                path
+            })
+            .collect();
+
+        let budget = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        for path in &fifos {
+            assert_eq!(read_with_budget(path, budget, &limit).readable, Readable::TimedOut);
+        }
+        // Two budgets spent on the two attempted reads, none on the rest.
+        assert!(started.elapsed() < budget * 5, "took {:?}", started.elapsed());
+        assert_eq!(limit.outstanding(), 2);
+
+        // The card answers: a writer opening each FIFO releases its reader.
+        for path in &fifos[..2] {
+            drop(std::fs::OpenOptions::new().write(true).open(path).unwrap());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while limit.outstanding() > 0 {
+            assert!(std::time::Instant::now() < deadline, "stranded reads never returned");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let good = dir.path().join("good.png");
+        write_png(&good);
+        assert!(read_with_budget(&good, budget * 50, &limit).readable.ok());
     }
 
     /// The bug this whole rewrite exists for: one file the card never
@@ -5444,6 +5587,7 @@ mod tests {
         paths.insert(2, stalled);
 
         let prior = PriorDecisions {
+            refresh: HashSet::new(),
             imported: maple_state::SeenSet::new(),
             skipped: maple_state::SeenSet::new(),
         };
@@ -5499,6 +5643,7 @@ mod tests {
             maple_state::SessionSettings::default(),
             maple_state::ImportSettings::default(),
             Arc::new(PriorDecisions {
+                refresh: HashSet::new(),
                 imported: maple_state::SeenSet::new(),
                 skipped: maple_state::SeenSet::new(),
             }),
@@ -5569,6 +5714,39 @@ mod tests {
             assert_eq!(a.preview, b.preview, "byte-identical preview, not a re-encode");
             assert!(b.readable.ok());
         }
+    }
+
+    #[test]
+    fn rescan_advice_bypasses_a_stale_preview_even_at_identical_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        write_png(&path);
+        let (first, _) = scan(dir.path());
+        scribble_over(&path);
+        let mut refresh = HashSet::new();
+        let mut status = copy_status_text(0, 1);
+        let failure = maple_import::CopyResult::Failed {
+            source: path.clone(),
+            error: "disk full".into(),
+        };
+        add_rescan_advice(&mut status, &[failure], &mut refresh);
+        assert!(refresh.is_empty());
+        assert_eq!(status, "Copied 0, 1 failed");
+
+        let mismatch = maple_import::CopyResult::Rescan { source: path.clone() };
+        add_rescan_advice(&mut status, &[mismatch], &mut refresh);
+        assert!(status.starts_with("Rescan"));
+        assert!(status.ends_with("Copied 0, 1 failed"));
+        let cache = Mutex::new(maple_import::PreviewCache::load_from(dir.path()));
+        let group = maple_import::scan_grouped(dir.path()).unwrap().remove(0);
+        let prior = PriorDecisions {
+            refresh,
+            imported: maple_state::SeenSet::new(),
+            skipped: maple_state::SeenSet::new(),
+        };
+        let job = read_one(0, &group, Duration::from_secs(5), &prior, dir.path(), &Medium::Folder, &cache);
+        assert_ne!(job.hash, first[0].content_hash);
+        assert_eq!(job.hash, maple_import::content_hash(&path).unwrap());
     }
 
     /// The other half of that key: a file that actually changed must be
@@ -5663,6 +5841,7 @@ mod tests {
             maple_state::SessionSettings::default(),
             maple_state::ImportSettings::default(),
             Arc::new(PriorDecisions {
+                refresh: HashSet::new(),
                 imported: maple_state::SeenSet::new(),
                 skipped: maple_state::SeenSet::new(),
             }),
@@ -5726,6 +5905,7 @@ mod tests {
             settings.clone(),
             maple_state::ImportSettings::default(),
             Arc::new(PriorDecisions {
+                refresh: HashSet::new(),
                 imported: maple_state::SeenSet::new(),
                 skipped: maple_state::SeenSet::new(),
             }),
@@ -5805,6 +5985,7 @@ mod tests {
             maple_state::SessionSettings::default(),
             maple_state::ImportSettings::default(),
             Arc::new(PriorDecisions {
+                refresh: HashSet::new(),
                 imported: maple_state::SeenSet::new(),
                 skipped: maple_state::SeenSet::new(),
             }),

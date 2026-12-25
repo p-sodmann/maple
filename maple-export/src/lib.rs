@@ -4,10 +4,12 @@
 //! implementation plan. The UI (`maple-ui/src/export*.rs`) owns windows and
 //! callbacks; everything that decides *what* is exported, and how, lives here.
 
+pub mod adaint;
 pub mod adjust;
 pub mod enhance_env;
 pub mod export;
 pub mod geometry;
+pub mod looks;
 pub mod naming;
 pub mod preflight;
 pub mod queue;

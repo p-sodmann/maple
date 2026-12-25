@@ -60,19 +60,31 @@ class Kandinsky:
         self.creativity = creativity
         self.pipe = None
 
-    def _load(self):
+    REQUIRED = ["model_index.json", "transformer/config.json", "vae/config.json",
+                "transformer/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors"]
+
+    def has_files(self) -> bool:
+        return all((self.path / name).is_file() for name in self.REQUIRED)
+
+    def ensure_files(self) -> None:
+        """Download the weights (about 8 GB) if they are not here yet."""
+        if self.has_files():
+            return
         try:
-            from kandinsky_image_sr import KandinskyImageSRPipeline
             from huggingface_hub import snapshot_download
         except ImportError as exc:
             raise RuntimeError("Kandinsky requires uv sync --extra kandinsky") from exc
-        required = ["model_index.json", "transformer/config.json", "vae/config.json",
-                    "transformer/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors"]
-        if not all((self.path / name).is_file() for name in required):
-            snapshot_download(
-                repo_id=f"kandinskylab/{KANDINSKY_MODEL}", revision=KANDINSKY_REVISION,
-                local_dir=self.path, allow_patterns=required,
-            )
+        snapshot_download(
+            repo_id=f"kandinskylab/{KANDINSKY_MODEL}", revision=KANDINSKY_REVISION,
+            local_dir=self.path, allow_patterns=self.REQUIRED,
+        )
+
+    def _load(self):
+        try:
+            from kandinsky_image_sr import KandinskyImageSRPipeline
+        except ImportError as exc:
+            raise RuntimeError("Kandinsky requires uv sync --extra kandinsky") from exc
+        self.ensure_files()
         dtype = torch.float32 if self.fp32 or self.device.type != "cuda" else torch.bfloat16
         pipe = KandinskyImageSRPipeline.from_pretrained(
             str(self.path), dtype=dtype, local_files_only=True,

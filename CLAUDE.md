@@ -111,8 +111,8 @@ still required (MSVC Build Tools on Windows, Xcode CLT on macOS,
 `build-essential` on Linux): `rusqlite` (`bundled`), `sqlite-vec`, and `webp`
 all compile vendored C sources via the `cc` crate.
 
-ONNX Runtime (`ort`) backend is selected via a Cargo feature on `maple-db`,
-forwarded through `maple-ui` and `maple` — **two separate build variants**:
+ONNX Runtime (`ort`) backend is selected via a Cargo feature on `maple-embed`,
+forwarded through `maple-db`, `maple-app`, `maple-sync`, `maple-ui` and `maple` — **two separate build variants**:
 
 ```sh
 # CPU build (default) — no flags needed:
@@ -147,12 +147,13 @@ single binary; the backend is fixed at compile time.
 |---|---|
 | `maple` | Binary entry point (`main.rs` → `maple_ui::run()`) |
 | `maple-ui` | Slint UI: windows, views, widgets; `ui/*.slint` compiled by `build.rs` |
+| `maple-app` | UI-independent copy plans, import sessions, persistence and library restructuring |
 | `maple-state` | Settings (settings.toml), Session (session.json), SeenSet (bloom filter) |
 | `maple-import` | Recursive image scanner, BLAKE3 hasher, file copier, raw file support |
-| `maple-db` | SQLite library database, background scanner, EXIF, AI tagging, face detection |
+| `maple-db` | SQLite library database, background scanner, EXIF, AI tagging, face tagging (stores what `maple-embed` infers) |
+| `maple-embed` | ONNX inference, no database: face detector/embedder, image and sentence embedders, `DinoEngine`, model download. Owns `ort` and the `cpu`/`gpu` backend features |
 | `maple-sync` | Sync *transport*: pairing handshake, `sync_trust.json`, request signing |
 | `maple-export` | Collection export: session/draft/job records, queue, geometry, adjustments, encoding, enhancement-worker bridge (no Slint, no DB) |
-| `maple-embed`, `maple-cluster`, `maple-tournament` | Future stubs (not yet implemented) |
 
 ## Architecture
 
@@ -185,14 +186,28 @@ single binary; the backend is fixed at compile time.
 - **Clone-shared structs**: Types like `LibraryGrid` wrap `Rc` internals and are cheaply cloned for closure captures.
 - **Singleton windows**: Each secondary window (`DetailWindow`, `ImportWindow`, `SettingsWindow`, `CollectionsWindow`) is held as `thread_local! { static X: RefCell<Option<T>> }`. Strong handle lives only there; all callbacks capture `slint::Weak`.
 - **Context struct + `wire_*` functions**: each window builds one context holding its shared handles (`AppCtx` in `lib.rs`, `ImportCtx` in `import.rs`, `NavState` in `detail.rs`) and passes it to one `wire_*` function per feature block instead of wiring every callback in one scope. The context holds the window as a `slint::Weak` only — callbacks clone fields out of it, never a strong handle. Startup call order is load-bearing (paging wired before the first `grid.load`, `grid::register` before any window that calls `request_reload`).
-- **Background workers**: AI tagger, face tagger, library scanner all follow the same spawn→loop→sleep→check-stop pattern.
+- **Background workers** (`maple_db::worker`): every long-lived thread belongs to a
+  `WorkerHandle`, which holds its `StopSignal` and `JoinHandle`. Dropping a handle asks
+  the thread to stop, so keep it. `run` puts the scanner, the metadata filler, the hasher,
+  the face tagger, the import copy and the restructure in one `Workers` set
+  (`maple-ui/src/background.rs`). After the event loop returns, it cancels the copy, then
+  waits up to 10 s and logs any worker still running. Workers sleep on `StopSignal::wait`,
+  never `thread::sleep`, so a stop interrupts an idle worker at once. There is **one
+  metadata filler per library**. The scanner and the import wake it through its `Waker`
+  instead of spawning another; wakes during a pass collapse into one more pass.
+- **Library paths** — The periodic scanner, import worker and restructure worker use
+  `maple_db::with_library_paths` on the same open database handle. Hold it from
+  snapshot through reconciliation, during import publication and registration,
+  or from the first move through the database updates. Enter it without holding the SQLite mutex. Release it before calling
+  change hooks. Separate opens and processes do not share this lock.
 - **Sync stamping**: every row in `maple_db::SYNCED_TABLES` carries `guid`/`rev`/`rev_dev`.
   Writers stamp *explicitly* via `Database::stamp()` — never via a trigger, since V17
   removed the last `AFTER UPDATE ON images` trigger for exactly that cost. Writes to
   machine-local columns (`status`, `path`, `raw_path`, `filename`, `locality`,
   `origin_device`) and to derived columns (centroids, `representative_*_id`) deliberately
   do **not** stamp; each carries a comment saying so. Deletes call
-  `Database::tombstone(table, ids)` *before* the `DELETE`.
+  `Database::delete_synced(table, ids)`. For multi-step mutations, reserve stamps before
+  opening the transaction and call `Database::tombstone` inside it before the `DELETE`.
 - **Merge engine** (`maple-db/src/sync/`): `collect_changes` reads local changes above a
   watermark, `apply_batch` merges a peer's. It lives in `maple-db`, not `maple-sync`,
   because merging needs transactional SQL over this schema — `maple-sync` is transport
@@ -239,9 +254,14 @@ single binary; the backend is fixed at compile time.
   - **The receiver verifies.** A display file's hash is in the (signed) URL and is
     checked against the bytes before anything is written into a library. That content
     address is *why* the upload route can sign an empty body and stream a 100 MB raw to
-    disk instead of buffering it to check a MAC. A **companion raw is unverifiable** —
-    the schema hashes the display file only — and is accepted on the pairing's word; an
-    `images.raw_hash` column would close that.
+    disk instead of buffering it to check a MAC. A **companion raw** is checked against
+    `images.raw_hash` (V22, replicated, `maple-db/src/raw_hashes.rs`) on both sides; a
+    mismatch is `BadRequest` on upload and skips the whole photo on download, since
+    adopting without the companion clears `raw_path` for good. Until some device has
+    hashed it (`spawn_raw_hasher`, the only local writer, reading outside the mutex) a
+    companion is accepted on the pairing's word, and the receiver records what arrived
+    (`note_received_raw_hash`). A newer row without a raw hash never erases a known one
+    (`COALESCE` in `update_row`), and the device that kept it re-stamps the row.
   - **Only a row that is already waiting can be filled in.** `Database::row_wanting`
     gates every upload, so a paired peer can complete a photo this library already
     replicated the metadata of and cannot invent, replace or misplace one. The
@@ -255,8 +275,8 @@ single binary; the backend is fixed at compile time.
     authority (it is holding the file and offering it), so an upload is itself the
     news; only the **extension** is taken from it, carried as `?raw=1&ext=RAF` and
     validated by `route::sanitise_ext` because it becomes part of a filename here.
-    `row_wanting` still gates the row, and companion bytes were *already* unverifiable
-    and taken on the pairing's word — an `images.raw_hash` column is what closes both.
+    `row_wanting` still gates the row, and a companion whose hash is known is verified
+    whatever the row said about its existence.
   - **Rename and adopt happen under one database lock.** The 60-second scanner inserts
     any file no row claims and `images.path` is UNIQUE, so a scan landing between the
     two would take the path and leave `adopt_original` failing on the constraint. Bytes
@@ -292,13 +312,20 @@ single binary; the backend is fixed at compile time.
   asking for. Without that case it could only be learned at INSERT, so a servant that
   acquired a companion after the photo first replicated left the master NULL forever and
   `blob_upload` refused every `?raw=1` with BadRequest.
-- **Known gap: `missing` does not replicate.** `status` is machine-local, the scanner's
-  `mark_missing` writes no tombstone, `collect_images` sends rows whatever their status,
-  and `apply` inserts every new row as `present` + `remote`. So a photo whose file
-  vanishes on its origin stays `present` on every peer, drawn as "held on <device>",
-  with no way to be filled. Not designed away yet; it is how the staged-original
-  phantoms (`repair-staging`) outlived their files, and any other file deleted out from
-  under the library on one device does the same.
+- **File availability replicates as holdings, not as `status`** (`maple-db/src/holdings.rs`,
+  V22 `image_holdings`). `status` stays machine-local. Each device publishes one stamped
+  row per photo it keeps locally (`present` | `missing`), and only ever its own rows, so
+  two devices holding the same photo cannot hide each other's copies. The rows are a
+  projection of `status` written by `Database::publish_holdings`, which the scanner calls
+  after every complete pass; do not write holdings anywhere else. A pass that would
+  publish at least 50 new losses that are also over a fifth of the local library
+  publishes none of them (an empty mount point looks exactly like that). A remote photo
+  whose every holder reports `missing` is **lost**: `LibraryImage::lost`, drawn "lost on
+  <device>", left out of `originals_to_fetch`/`wanted_hashes` (`sync::originals::FILLABLE`),
+  listed by the header's "Lost" filter, and removed only by the user's two-click "Remove
+  lost photos" (`Database::remove_lost_photos`, which re-checks the predicate and
+  tombstones). A row with no holdings at all came from a build before V22 and is treated
+  as fillable. Holdings changed the wire format: `PROTOCOL_VERSION` is 2.
 - **The two ends of one link do not mean the same thing by a mode.** `PeerMode` is the
   *servant's* choice and governs both directions (`worker::peer_mode`), and **Relay is
   the pairing default on both sides** (`persist_pairing`, in `settings_window.rs` and
@@ -454,7 +481,10 @@ single binary; the backend is fixed at compile time.
   how this was found; it now says "scanning" until the scan is actually over, because
   "none yet" and "none found" are different answers. A file the card never returns from is **outlived, not cancelled** — the read
   runs on its own thread and `recv_timeout` walks away after `read_timeout_secs`, the
-  same trade `image_loader.rs` makes. Its path is logged under the
+  same trade `image_loader.rs` makes. `maple_import::StallLimit::for_medium` bounds the
+  threads left behind: at four outstanding reads per source root, further reads are not
+  attempted and report `TimedOut` at once, until a stranded read returns. The scan and
+  preview recovery share that count. Its path is logged under the
   `maple::import::unreadable` target and the photo stays listed, selectable and copyable
   with no preview. A display file that will not *decode* falls back to the group's other
   files — a raw + JPEG pair lists the JPEG as the display file, so one corrupt JPEG would
@@ -482,8 +512,8 @@ single binary; the backend is fixed at compile time.
   each other**, so each carries its own `default_cut`. `ColorKmeansEngine` sees the palette
   and not where any of it is; `GridHistogramEngine` sees colour *and* its layout;
   `BlockTileEngine` counts the fraction of the frame that held still, which is the one
-  built for a moving subject in a fixed scene; `maple_db::DinoEngine` is the baseline, in
-  `maple-db` because `maple-import` must stay free of `ort`. `TimeGapEngine` is an engine
+  built for a moving subject in a fixed scene; `maple_embed::DinoEngine` (re-exported as `maple_db::DinoEngine`) is the baseline, in
+  `maple-embed` because `maple-import` must stay free of `ort`. `TimeGapEngine` is an engine
   too, and votes on the clock alone: a curve through `1 s→0.00, 1 min→0.50,
   10 min→0.85, 1 h→1.00`, interpolated in **log time** because the interesting range
   spans four orders of magnitude. It is a separate mechanism from the threshold shaping
@@ -726,6 +756,11 @@ single binary; the backend is fixed at compile time.
   scroll alone. The row is deliberately *not* the index — hiding old photos renumbers
   every row without moving a photo, so sending the index would scroll to the wrong place,
   and `-1` (filtered out) means "leave the scroll where it is".
+- **Application workflows** — `maple-app` owns the copy plan, session and persistence.
+  Snapshot paths, hashes, tags and embeddings before dispatch. Match results to photos
+  by source path and hash so a changed selection or row order cannot consume a new mark.
+  The UI owns Slint models, device staging, worker dispatch and rendering. Keep the
+  application crate independent of Slint so its tests can run without a window.
 - **Import tags are collections** (`wire_tags` in `maple-ui/src/import.rs`): Maple has one
   labelling system, so a tag assigned while triaging *is* a `collections` row — no new
   table, and what the import writes is immediately visible in the Collections window,
@@ -735,7 +770,8 @@ single binary; the backend is fixed at compile time.
   one triage pass produce two differently-tagged sets without copying twice. Unmarking
   drops the record, so a photo re-marked under a different brush cannot pick the old tags
   back up, and `c` means "stop tagging", never "untag". The brush survives a copy (the
-  next pass keeps tagging); `brushed` does not, since the selection it belongs to is gone.
+  next pass keeps tagging). Consume the stored tags only for successfully imported photos
+  whose selection did not change during the copy. Retain the rest for retry.
   Three smaller rules: a typed name that already exists is **adopted, not rejected**
   (`collections.name` is UNIQUE, and the user means that one), a new tag's colour is
   derived **from its name** so two devices that both create "Holiday" before they sync
@@ -860,19 +896,97 @@ single binary; the backend is fixed at compile time.
   partial file, `JobQueue::reconcile` marks an interrupted job saved only if
   its file exists, and a retry reuses the reserved name. **State is JSON in
   `config_dir()/exports/`**, not `settings.toml` (non-atomic, eats comments).
+  **Automatic tone is AdaInt, in Rust** (`maple_export::adaint`): the
+  released FiveK-sRGB checkpoint predicts a 33³ LUT on non-uniform vertices
+  from a 256×256 area-average of the photo; ~70 M MACs, so it runs in plain
+  Rust rather than through `ort`, which keeps `maple-export` free of it.
+  **The weights are fetched, not shipped**: the first click on Auto runs
+  `scripts/adaint/fetch_model.py` (`maple-ui/src/export/auto_model.rs`),
+  which downloads from a pinned commit, refuses any other SHA-256, reads
+  the `.pth` through an unpickler that resolves only the three names a
+  float state dict needs (a checkpoint is a pickle, and pickle can run
+  anything), and writes `config_dir()/models/adaint-fivek-srgb.bin`
+  atomically. Standard library only, so it needs no venv and runs from a
+  read-only app bundle (`Resources/adaint`). `adaint::installed` caches
+  only a successful load, so no restart; the preview draws without Auto
+  when the model is missing, an export **fails** instead. The model tests
+  are `#[ignore]`d — `cargo test -p maple-export -- --ignored` after
+  fetching (or with `MAPLE_ADAINT_MODEL`). Three rules.
+  The LUT reads the **whole oriented photo, never the crop**, so framing and
+  zoom cannot change it. `Adjustments::auto` stores an **amount, never the
+  table**: the table is a deterministic function of the photo, so a job
+  recomputes what the preview showed and "Apply to remaining" gives each
+  photo its own. And an `f32` decode is **quantised to 8 bits before
+  prediction** (`lut_for_rgba32f`), so the export sees the bytes the
+  preview's `to_rgb8` copy did — identical LUT, not a near one. Every render
+  path builds its `Prepared` through `render::prepare`; `Prepared::new`
+  alone silently ignores `auto`. The parity test checks each stage against
+  `scripts/adaint/adaint_ref.py` (fixture: `make_fixture.py`); `cargo run --release -p maple-export
+  --example autotone -- <photo> <out.png> [amount]` renders one photo, and
+  `scripts/adaint/compare.py` puts it beside `enhance.py`'s CLAHE
+  `auto_tone`, which Maple no longer sends to the worker (always
+  `--no-tone`; the CLI keeps it).
+  **A photo's look outlives its session** (`maple_export::looks`,
+  `exports/looks.json`): framing and adjustments, keyed by the display
+  file's BLAKE3 — a rotation rewrites the file, and a crop stored as frame
+  fractions must not land on different pixels. Recorded on every
+  `Manager::save` for drafts that are reviewed or submitted; seeded into a
+  new interactive session in `export::begin`. Enhancement and size are
+  deliberately *not* carried (setup chose them for this export), and
+  automatic sessions neither read nor write it, or one would record "no
+  crop" over every crop. A look equal to the session defaults deletes the
+  entry, which is what makes **Reset** forget.
+  **A silent worker is killed, a slow one is not** (`WorkerHandle::call`):
+  stdout is read on its own thread into a channel and `call` waits with
+  `recv_timeout`, so the limit is on *silence* (30 min, `MAPLE_ENHANCE_TIMEOUT_SECS`;
+  5 min to reach `ready`), never on a job's total length — any event resets it.
+  That only works because the worker keeps talking where it would otherwise go
+  quiet: `keepalive` beats around downloads (Kandinsky is 8 GB), and SeedVR2,
+  a subprocess with no protocol of its own, is watched through its scratch
+  directory and reported per finished tile. The worker is spawned in its own
+  **process group** and killed with `kill(-pgid)`, because killing the Python
+  alone leaves the SeedVR2 grandchild holding the GPU. **Install location**:
+  `scripts/bundle-macos.sh` copies the unignored `scripts/enhance` files into
+  `Maple.app/Contents/Resources/enhance`, but a signed bundle cannot hold a
+  venv, so they are never run from there — `install.sh` copies them to
+  `config_dir()/enhance` and runs `uv sync`, the last place `locate` looks, and
+  the "not installed" message names the bundled installer when there is one.
+  `ai_available()` caches only a *yes*, so installing needs no restart.
   The GPU acceptance test is `#[ignore]`d:
   `cargo test -p maple-ui --lib -- --ignored mixed_batch --nocapture`.
+  **Compare puts the original on the export's pixel grid**
+  (`maple-ui/src/export/compare.rs`): a Saved job's file is shown against its
+  source drawn through the *job's* frozen `edits.geometry` (not the draft,
+  which may have moved on), no adjustments, no enhancement, export pixel
+  `(x, y)` mapped to the same fraction of the effective crop
+  (`original_view`). That is what makes the Space toggle meaningful, since
+  whatever changes on screen is what colour, restore and SR did, and
+  `the_original_lines_up_with_a_real_export` holds it to a real
+  `render_export` (0.24 mean difference aligned, 10 when shifted by 4 px). The worker
+  renders *both* at the view's physical size on every zoom/pan, so the toggle
+  is a Slint property flip. The original is sampled from the source decode
+  via `render_view`, never made full-size.
+  **The crop is dragged on one stationary surface** (`CropSurface` in
+  `export_review.slint`), which hit-tests the handle rectangles itself. The
+  handles used to be TouchAreas bound to the crop that measured the pointer as
+  `absolute-position + mouse-x`. For elements inside a `for` repeater that
+  double-counted the handle's own movement: measured with synthetic events,
+  an edge handle moved the crop 690 px for 60 px of pointer travel. Measure a
+  drag in a frame that does not move with it.
 - **Raw file support**: Only Fujifilm RAF currently. Always use `maple_import::loadable_image_bytes(path)` for loading images (handles raw preview extraction transparently). Check format with `maple_import::is_raw_format(path)`.
 
 ### Database
-- SQLite in WAL mode, schema versioned via `PRAGMA user_version` (currently v20).
+- SQLite in WAL mode, schema versioned via `PRAGMA user_version` (currently v22).
+- The local V21 tables `pending_moves` and `import_receipts` support recovery across
+  restarts. See [the architecture plan](docs/architecture-plan.md#recovery-behavior).
+  When moving a file, update its receipt in the same transaction as the image row.
 - Migrations live in `maple-db/src/schema.rs` as append-only `if version < N` steps that
   **replay history** — a fresh database runs every step in order, so a later step may
   undo an earlier one (V17 drops the FTS table V2 creates). Add new steps at the end;
   never edit an existing one.
 - `PRAGMA foreign_keys` is enabled explicitly in `Database::open`, so `ON DELETE CASCADE`
-  really cascades. Sync depends on this: one tombstone for a parent row propagates a
-  delete, and each device's own cascade clears that device's children.
+  removes dependent rows. Write tombstones for the parent and its replicated children
+  in the same transaction so a later parent edit cannot leave peers with different children.
 - One row per conceptual image; raw companions stored in `raw_path` column.
 - Text search is `LIKE` across `images`, `ai_descriptions`, `persons` and
   `image_exif_tags` (`text_from_where` in `lib.rs`). The V2 `image_fts` table was never
@@ -884,6 +998,7 @@ single binary; the backend is fixed at compile time.
 ```
 maple-ui/ui/                 — Slint markup (app.slint, detail.slint, library.slint, …)
 maple-ui/src/                — Rust UI controllers (grid.rs, detail.rs, import.rs, …)
-maple-db/src/models/         — ONNX inference framework (detection, embedding, session)
+maple-embed/src/             — ONNX inference framework (detection, embedding, session)
+maple-db/src/                — persistence; `Database` methods are split by table group (listing.rs, stacks.rs, descriptions.rs, collections.rs, faces.rs, …)
 maple-import/src/            — scan, copy, hash, canonical preview, raw format support
 ```

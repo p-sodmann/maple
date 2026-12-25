@@ -33,7 +33,7 @@ use rusqlite::Connection;
 /// is harmless: `rev` only ever needs to increase. The cost of *not*
 /// reserving would be reissuing stamps after a crash — two different rows
 /// sharing a `(rev, rev_dev)`, which silently corrupts merge decisions.
-const CLOCK_RESERVATION: i64 = 10_000;
+pub(crate) const CLOCK_RESERVATION: i64 = 10_000;
 
 /// This installation's identity and clock.
 pub struct SyncIdentity {
@@ -54,11 +54,24 @@ impl SyncIdentity {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        // An imported revision can exceed our local reservation, even when
+        // we closed before making another edit. Each MAX uses its rev index.
+        // Include tombstones and aliases as well as live rows.
+        let mut latest = ceiling;
+        for table in crate::sync::collect::SOURCES {
+            let rev: Option<i64> =
+                conn.query_row(&format!("SELECT MAX(rev) FROM {table}"), [], |r| r.get(0))?;
+            latest = latest.max(rev.unwrap_or_default());
+        }
         Ok(Self {
             device_id,
             // Resume *above* the ceiling: everything up to it may already
             // have been handed out before the process exited.
-            next: Cell::new(ceiling + 1),
+            next: Cell::new(
+                latest
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("sync clock exhausted"))?,
+            ),
             reserved: Cell::new(ceiling),
         })
     }
@@ -76,12 +89,18 @@ impl SyncIdentity {
         let rev = self.next.get().max(now_millis());
 
         if rev > self.reserved.get() {
-            let ceiling = rev + CLOCK_RESERVATION;
+            let ceiling = rev
+                .checked_add(CLOCK_RESERVATION)
+                .ok_or_else(|| anyhow::anyhow!("sync clock exhausted"))?;
             conn.execute(
-                "UPDATE sync_identity SET clock = ?1 WHERE id = 1",
+                "UPDATE sync_identity SET clock = MAX(clock, ?1) WHERE id = 1",
                 [ceiling],
             )?;
-            self.reserved.set(ceiling);
+            // A surrounding transaction can still roll this reservation
+            // back. Cache only a ceiling we know is durable.
+            if conn.is_autocommit() {
+                self.reserved.set(ceiling);
+            }
         }
 
         self.next.set(rev + 1);
@@ -95,7 +114,7 @@ impl SyncIdentity {
     /// sender's clock runs ahead of ours.
     pub fn observe(&self, remote_rev: i64) {
         if remote_rev >= self.next.get() {
-            self.next.set(remote_rev + 1);
+            self.next.set(remote_rev.saturating_add(1));
         }
     }
 }
@@ -193,10 +212,46 @@ mod tests {
     }
 
     #[test]
+    fn rolled_back_reservation_does_not_cover_a_later_commit() {
+        let conn = db();
+        let id = SyncIdentity::load(&conn).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        id.stamp(&tx).unwrap();
+        tx.rollback().unwrap();
+        let issued = id.stamp(&conn).unwrap().0;
+        let ceiling: i64 = conn
+            .query_row("SELECT clock FROM sync_identity", [], |r| r.get(0))
+            .unwrap();
+        assert!(ceiling >= issued);
+    }
+
+    #[test]
+    fn reopening_accounts_for_received_rows_deletes_and_aliases() {
+        let conn = db();
+        let future = now_millis() + 10_000_000;
+        for (i, sql) in [
+            "INSERT INTO persons(name, created_at, guid, rev, rev_dev) VALUES ('Ada',0,'p',?1,'peer')",
+            "INSERT INTO sync_tombstones(guid, entity, rev, rev_dev) VALUES ('gone','images',?1,'peer')",
+            "INSERT INTO sync_guid_aliases(alias, guid, rev, rev_dev) VALUES ('lost','new',?1,'peer')",
+        ].into_iter().enumerate() {
+            let received = future + i as i64 * (CLOCK_RESERVATION + 10);
+            conn.execute(sql, [received]).unwrap();
+            let id = SyncIdentity::load(&conn).unwrap();
+            assert!(id.stamp(&conn).unwrap().0 > received);
+        }
+    }
+
+    #[test]
     fn device_id_is_stable_across_reopens() {
         let conn = db();
-        let first = SyncIdentity::load(&conn).expect("load").device_id().to_owned();
-        let second = SyncIdentity::load(&conn).expect("load").device_id().to_owned();
+        let first = SyncIdentity::load(&conn)
+            .expect("load")
+            .device_id()
+            .to_owned();
+        let second = SyncIdentity::load(&conn)
+            .expect("load")
+            .device_id()
+            .to_owned();
         assert_eq!(first, second);
         assert_eq!(first.len(), 32, "expected 16 random bytes as hex");
     }

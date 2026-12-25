@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::path_template::{self, TemplateContext};
 use crate::ExifDateTime;
+use crate::read_metrics::measure;
 
 /// Result of a single file copy operation.
 #[derive(Debug, Clone)]
@@ -17,14 +18,31 @@ pub enum CopyResult {
     /// knows about a photo (its content hash, its raw companion) is keyed by
     /// the source path it was scanned under.
     Ok { source: PathBuf, dest: PathBuf },
+    /// The scan did not identify these bytes. A retry needs a fresh scan.
+    Rescan { source: PathBuf },
     /// File copy failed. Contains the source path and error message.
     Failed { source: PathBuf, error: String },
+}
+
+impl CopyResult {
+    fn failure(source: &Path, error: anyhow::Error) -> Self {
+        let source = source.to_owned();
+        if error.is::<IdentityMismatch>() {
+            Self::Rescan { source }
+        } else {
+            Self::Failed { source, error: error.to_string() }
+        }
+    }
 }
 
 /// Summary of a batch copy operation.
 #[derive(Debug, Clone)]
 pub struct CopySummary {
+    /// Files written by this attempt.
     pub copied: usize,
+    /// Prior copies verified against the source, also included in results.
+    pub reused: usize,
+    /// All failures, including those requiring a fresh scan.
     pub failed: usize,
     pub results: Vec<CopyResult>,
 }
@@ -40,7 +58,7 @@ impl CopySummary {
             .iter()
             .filter_map(|r| match r {
                 CopyResult::Ok { source, dest } => Some((source.clone(), dest.clone())),
-                CopyResult::Failed { .. } => None,
+                CopyResult::Failed { .. } | CopyResult::Rescan { .. } => None,
             })
             .collect()
     }
@@ -63,90 +81,242 @@ pub fn copy_images<F>(
     destination: &Path,
     folder_template: &str,
     filename_template: &str,
-    mut on_progress: F,
+    on_progress: F,
 ) -> anyhow::Result<CopySummary>
 where
     F: FnMut(usize, usize),
 {
-    anyhow::ensure!(
-        destination.is_dir(),
-        "{} is not a directory",
-        destination.display()
-    );
+    copy_images_resuming(sources, destination, folder_template, filename_template, &HashMap::new(), on_progress)
+}
 
-    let total = sources.len();
-    let mut results = Vec::with_capacity(total);
-    let mut copied = 0usize;
-    let mut failed = 0usize;
+/// Resume incomplete groups with the same destination settings.
+/// Retain the full input order for counter templates. Never infer ownership
+/// from a filename collision, and verify both sides before skipping a write.
+pub fn copy_images_resuming<F>(
+    sources: &[PathBuf],
+    destination: &Path,
+    folder_template: &str,
+    filename_template: &str,
+    previous: &HashMap<PathBuf, PathBuf>,
+    on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(usize, usize),
+{
+    copy_images_with_receipts(
+        sources, destination, folder_template, filename_template, previous,
+        |_, _| Ok(()), on_progress,
+    )
+}
 
-    for (i, src) in sources.iter().enumerate() {
-        let original_stem = src
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
-        let extension = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+/// Persist the destination before starting each new write. A restart can
+/// reuse a finished file even if the worker never returned a summary.
+/// Missing or partial files still go through normal content verification.
+pub fn copy_images_with_receipts<F>(
+    sources: &[PathBuf],
+    destination: &Path,
+    folder_template: &str,
+    filename_template: &str,
+    previous: &HashMap<PathBuf, PathBuf>,
+    record: impl FnMut(&Path, &Path) -> anyhow::Result<()>,
+    on_progress: F,
+) -> anyhow::Result<CopySummary>
+where
+    F: FnMut(usize, usize),
+{
+    CopyBatch { sources, destination, folder_template, filename_template, previous }
+        .run(|| false, record, on_progress)
+}
 
-        let ctx = crate::exif_read::read(src);
-        let (datetime, camera) = (ctx.datetime, ctx.camera);
-        let datetime = datetime.or_else(|| mtime_fallback(src));
-        let ctx = TemplateContext {
-            datetime,
-            original_stem,
-            counter: i + 1,
-            camera: camera.as_deref(),
-        };
+/// The ordered input for an import attempt. Keep the same source positions
+/// for counter-based naming even when a previous destination is reused.
+pub struct CopyBatch<'a> {
+    pub sources: &'a [PathBuf],
+    pub destination: &'a Path,
+    pub folder_template: &'a str,
+    pub filename_template: &'a str,
+    pub previous: &'a HashMap<PathBuf, PathBuf>,
+}
 
-        let target_dir = if folder_template.is_empty() {
-            destination.to_path_buf()
-        } else {
-            destination.join(path_template::render_folder(folder_template, &ctx))
-        };
-
-        if target_dir != destination {
-            if let Err(e) = std::fs::create_dir_all(&target_dir) {
-                let msg = format!("failed to create {}: {e}", target_dir.display());
-                tracing::warn!("{msg}");
-                results.push(CopyResult::Failed {
-                    source: src.clone(),
-                    error: msg,
-                });
-                failed += 1;
-                on_progress(i + 1, total);
-                continue;
-            }
-        }
-
-        let stem = path_template::render_filename_stem(filename_template, &ctx);
-        let stem = if stem.is_empty() { original_stem.to_owned() } else { stem };
-        let dest_path = unique_dest_path(&stem, extension, &target_dir);
-
-        match std::fs::copy(src, &dest_path) {
-            Ok(_) => {
-                tracing::info!("Copied {} → {}", src.display(), dest_path.display());
-                results.push(CopyResult::Ok {
-                    source: src.clone(),
-                    dest: dest_path,
-                });
-                copied += 1;
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                tracing::warn!("Copy failed {} → {}: {e}", src.display(), dest_path.display());
-                results.push(CopyResult::Failed {
-                    source: src.clone(),
-                    error: msg,
-                });
-                failed += 1;
-            }
-        }
-        on_progress(i + 1, total);
+impl CopyBatch<'_> {
+    /// Cancellation is cooperative between files. Results cover the attempted
+    /// prefix only, so completed writes can still be registered and a partially
+    /// copied group can be retried from its receipts.
+    pub fn run(
+        self,
+        cancelled: impl Fn() -> bool,
+        record: impl FnMut(&Path, &Path) -> anyhow::Result<()>,
+        on_progress: impl FnMut(usize, usize),
+    ) -> anyhow::Result<CopySummary> {
+        self.run_verified(&HashMap::new(), cancelled, record, on_progress)
     }
 
-    Ok(CopySummary {
-        copied,
-        failed,
-        results,
-    })
+    /// Reject a changed display before publishing or reusing its destination.
+    /// Companions without a scan hash still use ordinary receipt verification.
+    pub fn run_verified(
+        self,
+        scanned: &HashMap<&Path, [u8; 32]>,
+        cancelled: impl Fn() -> bool,
+        mut record: impl FnMut(&Path, &Path) -> anyhow::Result<()>,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> anyhow::Result<CopySummary> {
+        let Self { sources, destination, folder_template, filename_template, previous } = self;
+        anyhow::ensure!(
+            destination.is_dir(),
+            "{} is not a directory",
+            destination.display()
+        );
+
+        let total = sources.len();
+        let mut results = Vec::with_capacity(total);
+        let mut copied = 0usize;
+        let mut reused = 0usize;
+        let mut failed = 0usize;
+
+        for (i, src) in sources.iter().enumerate() {
+            if cancelled() {
+                break;
+            }
+            let expected = scanned.get(src.as_path());
+            if let Some(dest) = previous.get(src).filter(|path| path.starts_with(destination)) {
+                let verified = measure(|| crate::content_hash(src)).and_then(|source_hash| {
+                    verify_identity(expected, &source_hash)?;
+                    if !dest.try_exists()? {
+                        return Ok(false);
+                    }
+                    Ok(crate::content_hash(dest)? == source_hash)
+                });
+                match verified {
+                    Ok(true) => {
+                        results.push(CopyResult::Ok { source: src.clone(), dest: dest.clone() });
+                        reused += 1;
+                        on_progress(i + 1, total);
+                        continue;
+                    }
+                    Err(err) => {
+                        // A transient read error is no reason to create a second copy.
+                        results.push(CopyResult::failure(src, err));
+                        failed += 1;
+                        on_progress(i + 1, total);
+                        continue;
+                    }
+                    Ok(false) => {} // Missing or changed. Use normal collision handling.
+                }
+            }
+            let original_stem = src
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file");
+            let extension = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+            let (datetime, camera) = measure(|| {
+                let ctx = crate::exif_read::read(src);
+                (ctx.datetime.or_else(|| mtime_fallback(src)), ctx.camera)
+            });
+            let ctx = TemplateContext {
+                datetime,
+                original_stem,
+                counter: i + 1,
+                camera: camera.as_deref(),
+            };
+
+            let target_dir = if folder_template.is_empty() {
+                destination.to_path_buf()
+            } else {
+                destination.join(path_template::render_folder(folder_template, &ctx))
+            };
+
+            if target_dir != destination {
+                if let Err(e) = std::fs::create_dir_all(&target_dir) {
+                    let msg = format!("failed to create {}: {e}", target_dir.display());
+                    tracing::warn!("{msg}");
+                    results.push(CopyResult::Failed {
+                        source: src.clone(),
+                        error: msg,
+                    });
+                    failed += 1;
+                    on_progress(i + 1, total);
+                    continue;
+                }
+            }
+
+            let stem = path_template::render_filename_stem(filename_template, &ctx);
+            let stem = if stem.is_empty() { original_stem.to_owned() } else { stem };
+            let dest_path = unique_dest_path(&stem, extension, &target_dir);
+
+            record(src, &dest_path)?;
+            match publish_copy(src, &dest_path, expected) {
+                Ok(_) => {
+                    tracing::info!("Copied {} → {}", src.display(), dest_path.display());
+                    results.push(CopyResult::Ok {
+                        source: src.clone(),
+                        dest: dest_path,
+                    });
+                    copied += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("Copy failed {} → {}: {e}", src.display(), dest_path.display());
+                    results.push(CopyResult::failure(src, e));
+                    failed += 1;
+                }
+            }
+            on_progress(i + 1, total);
+        }
+
+        Ok(CopySummary {
+            copied,
+            reused,
+            failed,
+            results,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct IdentityMismatch;
+
+impl std::fmt::Display for IdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source does not match the scan, rescan before importing")
+    }
+}
+
+fn verify_identity(expected: Option<&[u8; 32]>, actual: &[u8; 32]) -> anyhow::Result<()> {
+    if expected.is_some_and(|hash| hash != actual) {
+        anyhow::bail!(IdentityMismatch);
+    }
+    Ok(())
+}
+
+/// Keep interrupted writes out of the photo namespace. The name selected
+/// before writing the receipt can be claimed by another process at any time.
+fn publish_copy(
+    source: &Path,
+    destination: &Path,
+    expected: Option<&[u8; 32]>,
+) -> anyhow::Result<()> {
+    let dir = destination.parent().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut staged = tempfile::Builder::new().prefix(".maple-copy-").tempfile_in(dir)?;
+    measure(|| -> anyhow::Result<()> {
+        let mut input = std::fs::File::open(source)?;
+        let len = input.metadata()?.len();
+        let copied = if expected.is_some() {
+            let (copied, hash) = crate::hash::copy_and_hash(input, &mut staged)?;
+            verify_identity(expected, &hash)?;
+            copied
+        } else {
+            std::io::copy(&mut input, &mut staged)?
+        };
+        if copied != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof, "source size changed while copying",
+            ).into());
+        }
+        Ok(())
+    })?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(destination).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// Move one already-materialised file into a library, organised by the same
@@ -617,6 +787,81 @@ mod tests {
         let parts: Vec<_> = relative.components().collect();
         assert_eq!(parts.len(), 3, "{}", relative.display());
         assert!(dest.exists());
+    }
+
+    #[test]
+    fn retry_verifies_the_previous_copy_and_preserves_counter_positions() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let files = [src.path().join("a.jpg"), src.path().join("a.raf")];
+        fs::write(&files[0], b"display").unwrap();
+        let first = copy_images(&files, dst.path(), "", "{counter}", |_, _| {}).unwrap();
+        assert_eq!((first.copied, first.failed), (1, 1));
+        let previous = first.destination_map();
+        fs::write(&files[1], b"raw").unwrap();
+        let retry = copy_images_resuming(&files, dst.path(), "", "{counter}", &previous, |_, _| {}).unwrap();
+        assert_eq!((retry.copied, retry.reused, retry.failed), (1, 1, 0));
+        assert_eq!(retry.destination_map()[&files[0]], previous[&files[0]]);
+        assert_eq!(retry.destination_map()[&files[1]], dst.path().join("0002.raf"));
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 2);
+
+        // A replaced file belongs to somebody else. Preserve it.
+        fs::write(&previous[&files[0]], b"changed").unwrap();
+        let retry = copy_images_resuming(&files, dst.path(), "", "{counter}", &retry.destination_map(), |_, _| {}).unwrap();
+        assert_eq!(fs::read(&previous[&files[0]]).unwrap(), b"changed");
+        assert_eq!(fs::read(&retry.destination_map()[&files[0]]).unwrap(), b"display");
+    }
+
+    #[test]
+    fn replacement_after_receipt_does_not_publish_a_different_photo() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let file = src.path().join("photo.jpg");
+        // Alter just the final byte, beyond the first read buffer.
+        let mut bytes = vec![1; 100_000];
+        fs::write(&file, &bytes).unwrap();
+        let scanned = HashMap::from([(file.as_path(), crate::hash_bytes(&bytes))]);
+        *bytes.last_mut().unwrap() = 2;
+        let result = CopyBatch {
+            sources: std::slice::from_ref(&file),
+            destination: dst.path(),
+            folder_template: "",
+            filename_template: "{original}",
+            previous: &HashMap::new(),
+        }
+        .run_verified(
+            &scanned,
+            || false,
+            |source, _| {
+                fs::write(source, &bytes)?;
+                Ok(())
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!((result.copied, result.failed), (0, 1));
+        assert!(matches!(&result.results[0], CopyResult::Rescan { source } if source == &file));
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn concurrent_publication_after_receipt_never_clobbers_the_winner() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let file = src.path().join("photo.jpg");
+        fs::write(&file, b"my file").unwrap();
+        let result = copy_images_with_receipts(
+            &[file], dst.path(), "", "{original}", &HashMap::new(),
+            |_, dest| {
+                fs::write(dest, b"another writer")?;
+                Ok(())
+            },
+            |_, _| {},
+        ).unwrap();
+        assert_eq!((result.copied, result.failed), (0, 1));
+        assert!(result.destination_map().is_empty());
+        assert_eq!(fs::read(dst.path().join("photo.jpg")).unwrap(), b"another writer");
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 1);
     }
 
     #[test]

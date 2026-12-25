@@ -13,9 +13,23 @@ use image::{Rgba, Rgba32FImage, RgbImage};
 #[cfg(test)]
 use image::Rgb;
 
+use std::sync::Arc;
+
+use crate::adaint::{self, Lut3d};
 use crate::adjust::Prepared;
 use crate::geometry::{self, Affine};
-use crate::settings::{CropRect, Edits, Geometry};
+use crate::settings::{Adjustments, CropRect, Edits, Geometry};
+
+/// The one way a render path builds its [`Prepared`]: with the photo's
+/// automatic-tone LUT when `auto` is on, computed by `lut` only then (it
+/// runs a network over the photo). Building a `Prepared` any other way
+/// would silently drop automatic tone from that path. An export propagates
+/// the error (a missing model fails the job rather than exporting without
+/// the tone the user approved); the preview may choose to draw without it.
+pub fn prepare(a: &Adjustments, lut: impl FnOnce() -> Result<Arc<Lut3d>, String>) -> Result<Prepared, String> {
+    let p = Prepared::new(a);
+    Ok(if p.wants_lut() { p.with_lut(Some(lut()?)) } else { p })
+}
 
 pub(crate) fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16)
@@ -181,12 +195,13 @@ pub fn warp_crop(src: &Rgba32FImage, g: &Geometry) -> Rgba32FImage {
     Rgba32FImage::from_raw(cw, ch, out).expect("sized above")
 }
 
-/// The full export render of everything Maple itself does: geometry, manual
-/// adjustments, output size. `src` is the oriented full-resolution decode.
-pub fn render_export(src: &Rgba32FImage, edits: &Edits) -> Rgba32FImage {
+/// The full export render of everything Maple itself does: geometry,
+/// adjustments, output size. `src` is the oriented full-resolution decode —
+/// also what automatic tone reads, the whole photo, as the preview does.
+pub fn render_export(src: &Rgba32FImage, edits: &Edits) -> Result<Rgba32FImage, String> {
     let (ow, oh) = (src.width() as f64, src.height() as f64);
     let mut img = warp_crop(src, &edits.geometry);
-    let prep = Prepared::new(&edits.adjustments);
+    let prep = prepare(&edits.adjustments, || Ok(adaint::installed()?.lut_for_rgba32f(src)))?;
     if !prep.is_neutral() {
         prep.apply_rgbaf(&mut img, threads());
     }
@@ -197,7 +212,7 @@ pub fn render_export(src: &Rgba32FImage, edits: &Edits) -> Rgba32FImage {
             *p = Rgba(p.0.map(|v| v.clamp(0.0, 1.0)));
         }
     }
-    img
+    Ok(img)
 }
 
 #[cfg(test)]
@@ -213,7 +228,7 @@ mod tests {
     #[test]
     fn identity_export_is_bit_exact() {
         let src = card(37, 23);
-        let out = render_export(&src, &Edits::default());
+        let out = render_export(&src, &Edits::default()).unwrap();
         assert_eq!(out, src);
     }
 
@@ -222,14 +237,14 @@ mod tests {
         let src = card(9, 5);
         let mut e = Edits::default();
         e.geometry.quarter_turns = 1;
-        let turned = render_export(&src, &e);
+        let turned = render_export(&src, &e).unwrap();
         assert_eq!(turned.dimensions(), (5, 9));
         // Top-right of the turned image is the source's top-left.
         assert_eq!(turned.get_pixel(4, 0), src.get_pixel(0, 0));
         // Bottom-left is the source's bottom-right.
         assert_eq!(turned.get_pixel(0, 8), src.get_pixel(8, 4));
         e.geometry.quarter_turns = 3;
-        let back = render_export(&turned, &e);
+        let back = render_export(&turned, &e).unwrap();
         assert_eq!(back, src);
     }
 
@@ -238,7 +253,7 @@ mod tests {
         let src = card(40, 30);
         let mut e = Edits::default();
         e.geometry.crop = CropRect { left: 0.25, top: 0.1, right: 0.75, bottom: 0.5 };
-        let out = render_export(&src, &e);
+        let out = render_export(&src, &e).unwrap();
         assert_eq!(out.dimensions(), (20, 12));
         assert_eq!(out.get_pixel(0, 0), src.get_pixel(10, 3));
         assert_eq!(out.get_pixel(19, 11), src.get_pixel(29, 14));
@@ -254,7 +269,7 @@ mod tests {
             let mut e = Edits::default();
             e.geometry.angle_deg = angle;
             assert!(geometry::is_valid(&e.geometry, 200.0, 150.0));
-            let out = render_export(&src, &e);
+            let out = render_export(&src, &e).unwrap();
             assert!(out.pixels().all(|p| (p.0[0] - 0.5).abs() < 1e-5));
             assert!(out.width() < 200 && out.height() < 150);
         }
@@ -275,7 +290,7 @@ mod tests {
         e.geometry.angle_deg = 5.0;
         e.geometry.crop = CropRect { left: 0.1, top: 0.1, right: 0.9, bottom: 0.9 };
         e.geometry.auto_crop = false;
-        let out = render_export(&src, &e);
+        let out = render_export(&src, &e).unwrap();
         let centroid = |img: &dyn Fn(u32, u32) -> f32, ww: u32, hh: u32| {
             let (mut sx, mut sy, mut s) = (0.0, 0.0, 0.0);
             for y in 0..hh {
@@ -304,7 +319,7 @@ mod tests {
         let src = card(40, 30);
         let mut e = Edits::default();
         e.size = Size { scale: 2.0, max_edge: Some(50) };
-        assert_eq!(render_export(&src, &e).dimensions(), (50, 38));
+        assert_eq!(render_export(&src, &e).unwrap().dimensions(), (50, 38));
     }
 
     #[test]
@@ -365,7 +380,7 @@ mod tests {
                         let tag = format!("{sw}x{sh} {angle}° turns {turns} {aspect:?} {crop:?}");
                         assert!(geometry::is_valid(&e.geometry, ow, oh), "{tag}");
 
-                        let out = render_export(&src, &e);
+                        let out = render_export(&src, &e).unwrap();
                         let (cw, ch) = out.dimensions();
                         // Every output pixel's centre maps inside the source.
                         let m = geometry::inverse_map(&e.geometry, ow, oh, cw, ch);
@@ -403,6 +418,52 @@ mod tests {
         }
     }
 
+    /// Automatic tone in the preview is automatic tone in the export: the
+    /// preview predicts its LUT from the 8-bit copy of the whole decode, the
+    /// export from the `f32` decode itself, and on a rotated off-centre crop
+    /// the two renders still agree. The LUT reads the whole photo, never the
+    /// crop, so framing cannot change it.
+    #[test]
+    #[ignore = "needs the Auto model: python3 scripts/adaint/fetch_model.py"]
+    fn auto_tone_in_the_preview_is_auto_tone_in_the_export() {
+        adaint::configure(
+            std::env::var_os("MAPLE_ADAINT_MODEL")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| maple_state::config_dir().join("models").join(adaint::MODEL_FILE)),
+        );
+        let (sw, sh) = (320u32, 240u32);
+        let src = Rgba32FImage::from_fn(sw, sh, |x, y| {
+            let (u, v) = (x as f32 / sw as f32, y as f32 / sh as f32);
+            Rgba([0.25 + 0.3 * u, 0.2 + 0.25 * v, 0.3 + 0.2 * (5.0 * u).sin().abs(), 1.0])
+        });
+        let (ow, oh) = (sw as f64, sh as f64);
+        let full8 = RgbImage::from_fn(sw, sh, |x, y| Rgb(src.get_pixel(x, y).0[..3].try_into().map(|p: [f32; 3]| p.map(|v| (v * 255.0).round() as u8)).unwrap()));
+        let mut e = Edits::default();
+        e.geometry.angle_deg = 4.0;
+        e.geometry.crop = CropRect { left: 0.1, top: 0.15, right: 0.7, bottom: 0.85 };
+        e.adjustments.auto = 100.0;
+        e.adjustments.contrast = 10.0;
+
+        let plain = render_export(&src, &Edits { adjustments: Adjustments { auto: 0.0, ..e.adjustments }, ..e }).unwrap();
+        let out = render_export(&src, &e).unwrap();
+        let (cw, ch) = out.dimensions();
+        let moved: f64 = out.pixels().zip(plain.pixels()).map(|(a, b)| (a.0[0] - b.0[0]).abs() as f64).sum::<f64>() / (cw * ch) as f64;
+        assert!(moved > 0.01, "auto tone changed nothing ({moved})");
+
+        let prep = prepare(&e.adjustments, || Ok(adaint::installed()?.lut_for_rgb8(&full8))).unwrap();
+        let c = geometry::effective_crop(&e.geometry, ow, oh);
+        let view = View { x0: c.left * ow, y0: c.top * oh, x1: c.right * ow, y1: c.bottom * oh };
+        let pv = render_view(&full8, ow, oh, &e.geometry, view, cw, ch, Some(&prep), [255, 0, 255]);
+        let mut diff = 0.0f64;
+        for (a, b) in out.pixels().zip(pv.pixels()) {
+            for k in 0..3 {
+                diff += (a.0[k] as f64 * 255.0 - b.0[k] as f64).abs();
+            }
+        }
+        let mean = diff / (cw * ch * 3) as f64;
+        assert!(mean < 3.0, "preview and export differ by {mean:.2}/255 on average");
+    }
+
     /// Straightening never eats into the crop: the effective crop is derived
     /// from the stored one each time, so +5°, then −5°, then 0° returns the
     /// exact crop the user drew, and reset returns an exact copy.
@@ -417,7 +478,7 @@ mod tests {
             let _ = geometry::effective_crop(&g, 300.0, 200.0);
         }
         assert_eq!(geometry::effective_crop(&g, 300.0, 200.0), drawn);
-        let reset = render_export(&src, &Edits::default());
+        let reset = render_export(&src, &Edits::default()).unwrap();
         assert_eq!(reset.as_raw(), src.as_raw());
     }
 }

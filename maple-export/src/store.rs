@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::looks::Looks;
 use crate::queue::JobQueue;
 use crate::session::{Mode, Session};
 use crate::settings::{Edits, OutputSettings};
@@ -61,6 +62,15 @@ impl Store {
 
     pub fn save_state(&self, state: &State) -> anyhow::Result<()> {
         self.write("state.json", state)
+    }
+
+    /// Per-photo looks remembered across exports ([`crate::looks`]).
+    pub fn load_looks(&self) -> Looks {
+        self.read("looks.json").unwrap_or_default()
+    }
+
+    pub fn save_looks(&self, looks: &Looks) -> anyhow::Result<()> {
+        self.write("looks.json", looks)
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Option<T> {

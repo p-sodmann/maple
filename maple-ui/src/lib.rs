@@ -13,6 +13,7 @@ use maple_db::SearchQuery;
 
 slint::include_modules!();
 
+mod background;
 mod collections_page;
 mod date;
 mod debug_compare;
@@ -32,10 +33,12 @@ mod library_page;
 mod paging;
 mod path_template_window;
 mod people_page;
+mod performance;
 mod remote;
 mod rep_crop;
 mod services;
 mod settings_window;
+mod startup;
 mod sync_pairing;
 mod sync_status;
 mod sync_supervisor;
@@ -82,33 +85,19 @@ pub(crate) struct AppCtx {
 
 /// Boot the UI. Blocks until the window closes.
 pub fn run() -> anyhow::Result<()> {
-    let settings = maple_state::Settings::load();
+    let (settings, db) = startup::open()?;
+    let db = Arc::new(Mutex::new(db));
 
     // Attached phones and cameras take a moment to enumerate, so start
     // listening now rather than when the import page first asks. Nothing
     // runs until the event loop drains the main queue.
     maple_device::start_watching();
 
-    let db = match maple_db::Database::open(&settings.database_path) {
-        Ok(db) => Arc::new(Mutex::new(db)),
-        Err(e) => {
-            tracing::error!(
-                "Failed to open library database at {}: {e}",
-                settings.database_path.display()
-            );
-            let fallback = std::env::temp_dir().join("maple_library_fallback.db");
-            Arc::new(Mutex::new(
-                maple_db::Database::open(&fallback).expect("could not open fallback database"),
-            ))
-        }
-    };
-
     let cache_dir = settings.library_dir.join(".thumbcache");
-    let cache = Arc::new(maple_db::ThumbnailCache::open(&cache_dir).unwrap_or_else(|e| {
-        tracing::warn!("Thumbnail cache unavailable: {e}");
-        let fallback = std::env::temp_dir().join("maple_thumbcache_fallback");
-        maple_db::ThumbnailCache::open(&fallback).expect("could not open fallback thumbnail cache")
-    }));
+    let cache = Arc::new(maple_db::ThumbnailCache::open(&cache_dir).or_else(|e| {
+        tracing::warn!("Thumbnail cache unavailable at {}: {e}. Using a temporary cache.", cache_dir.display());
+        maple_db::ThumbnailCache::temporary()
+    })?);
 
     // Both background workers below change what the library contains without
     // anybody asking, so both have to say so: the grid is loaded once at
@@ -138,25 +127,36 @@ pub fn run() -> anyhow::Result<()> {
     // hidden, which the scanner already skips; excluding it by path as well
     // covers a library_dir set to something the hidden rule does not reach,
     // and the legacy folder covers a migration that failed.
-    maple_db::LibraryScanner::new(db.clone(), settings.library_dir.clone(), Some(cache.clone()))
-        .exclude_root(maple_state::device_staging_dir())
-        .exclude_root(maple_state::legacy_device_staging_dir())
-        .on_change(refresh.clone())
-        .spawn();
+    // Every long-lived worker is owned here and stopped before `run` returns.
+    let workers = maple_db::worker::Workers::new();
 
-    // Backfill EXIF metadata (curated fields + comprehensive tags) for any
-    // records inserted since the last run. Safe to call repeatedly — it only
-    // touches records where `exif_extracted = 0`.
-    maple_db::spawn_metadata_filler(db.clone(), Some(refresh));
+    // One filler for the library: it backfills EXIF metadata for any records
+    // inserted since the last run, then waits for the scanner or an import to
+    // wake it.
+    let filler = maple_db::spawn_metadata_filler(db.clone(), Some(refresh.clone()))?;
+    let metadata = filler.waker();
+    workers.adopt(filler);
+
+    workers.adopt(
+        maple_db::LibraryScanner::new(db.clone(), settings.library_dir.clone(), Some(cache.clone()))
+            .exclude_root(maple_state::device_staging_dir())
+            .exclude_root(maple_state::legacy_device_staging_dir())
+            .on_change(refresh)
+            .metadata_filler(metadata.clone())
+            .spawn()?,
+    );
+
+    // Hashes each companion raw once, so a sync transfer can verify it.
+    workers.adopt(maple_db::spawn_raw_hasher(db.clone())?);
 
     if settings.stacks.enabled {
-        maple_db::spawn_hasher(db.clone(), settings.stacks.clone(), Some(cache.clone()));
+        workers.adopt(maple_db::spawn_hasher(db.clone(), settings.stacks.clone(), Some(cache.clone())));
     }
+    background::install(background::Background { workers, metadata });
 
     let window = AppWindow::new()?;
 
     // ── Library grid ───────────────────────────────────────────────
-    let settings = maple_state::Settings::load();
     let grid = library_page::create_grid(&window, &settings, db.clone(), cache.clone());
 
     let current_query: Rc<RefCell<SearchQuery>> = Rc::new(RefCell::new(SearchQuery::default()));
@@ -168,8 +168,6 @@ pub fn run() -> anyhow::Result<()> {
     // a context switch, so unlike navigation they must not silently drop an
     // in-progress selection. No-op when select-mode is off or has no target.
     let resync_selection: Rc<dyn Fn()> = {
-        let db = db.clone();
-        let grid = grid.clone();
         let select_target = select_target.clone();
         let w = window.as_weak();
         Rc::new(move || {
@@ -178,9 +176,9 @@ pub fn run() -> anyhow::Result<()> {
             if !win.get_library_select_mode() {
                 return;
             }
-            let member_ids = services::collections::member_ids(&db, id);
-            let n = grid.apply_membership(&member_ids);
-            win.set_library_selected_count(n);
+            if win.get_library_membership_retry_id() < 0 {
+                win.invoke_collections_set_select_target(id as i32);
+            }
         })
     };
 
@@ -196,27 +194,15 @@ pub fn run() -> anyhow::Result<()> {
         )
     };
     let sync_status = maple_sync::SyncStatus::cell(sync_role);
-    let trust = match maple_sync::TrustStore::open_default(&device_id, &device_name) {
-        Ok(store) => Arc::new(Mutex::new(store)),
-        Err(e) => {
-            // A corrupt trust file is surfaced, not overwritten: it holds
-            // every paired device's key, and silently starting fresh would
-            // present as "everything needs re-pairing" while hiding why.
-            tracing::error!("Sync disabled — could not read the key store: {e}");
-            sync_status
-                .lock()
-                .map(|mut s| s.last_error = Some(e.to_string()))
-                .unwrap_or_default();
-            Arc::new(Mutex::new(
-                maple_sync::TrustStore::open(
-                    std::env::temp_dir().join("maple_sync_trust_fallback.json"),
-                    &device_id,
-                    &device_name,
-                )
-                .expect("a fresh fallback store cannot be corrupt"),
-            ))
-        }
-    };
+    let trust = maple_sync::TrustStore::open_default(&device_id, &device_name)
+        .unwrap_or_else(|err| {
+            // Local editing can continue. Never pair or start a listener
+            // against a different installation's temporary store.
+            let reason = format!("Sync disabled. Cannot read the pairing file. {err:#}");
+            tracing::error!("{reason}");
+            maple_sync::TrustStore::unavailable(&device_id, &device_name, reason)
+        });
+    let trust = Arc::new(Mutex::new(trust));
     let sync = sync_supervisor::SyncSupervisor::new(
         db.clone(),
         trust,
@@ -245,7 +231,7 @@ pub fn run() -> anyhow::Result<()> {
     // Let other windows (rotation, library restructure, …) request a grid
     // reload without needing `grid`/`current_query` threaded through their
     // own constructors — see `grid::request_reload`.
-    grid::register(grid, current_query, resync_selection);
+    grid::register(&grid, resync_selection);
 
     // Installs the paging feed and loads the first page — everything the
     // initial `load` can reach must already be wired at this point.
@@ -267,7 +253,7 @@ pub fn run() -> anyhow::Result<()> {
     import_page::wire(&window, &ctx);
 
     // ── AI / Faces toggles ─────────────────────────────────────────
-    wire_toggles(&window, &ctx);
+    let face_tagger = wire_toggles(&window, &ctx);
 
     // ── Theme propagation ──────────────────────────────────────────
     wire_theme(&window);
@@ -290,18 +276,37 @@ pub fn run() -> anyhow::Result<()> {
     // and calls `request_reload`.
     sync.restart();
 
+    let _performance = performance::start();
     window.run()?;
 
     // The listener and the worker both hold the database mutex during a
     // merge; stopping them before `run` returns keeps one from being
     // mid-transaction while the connection is torn down.
     sync.stop();
+    // A copy stops after its current file and still records what it copied.
+    import::cancel_copy();
+    if let Some(tagger) = face_tagger.lock().unwrap_or_else(|e| e.into_inner()).tagger.take() {
+        background::adopt(tagger.into_worker());
+    }
+    background::shutdown();
     Ok(())
 }
 
+/// The running face tagger, if detection is on, and a count of toggles.
+///
+/// The model loads on a helper thread. A toggle while it loads bumps the
+/// generation, so the helper discards a tagger nobody wants any more instead
+/// of installing it after detection was switched off.
+#[derive(Default)]
+struct FaceTaggerSlot {
+    tagger: Option<maple_db::FaceTagger>,
+    generation: u64,
+}
+
 /// Wire the header toggles that drive background work and the grid layout.
-fn wire_toggles(window: &AppWindow, ctx: &AppCtx) {
-    let face_tagger: Arc<Mutex<Option<maple_db::FaceTagger>>> = Arc::new(Mutex::new(None));
+/// Returns the face tagger slot, which `run` stops at exit.
+fn wire_toggles(window: &AppWindow, ctx: &AppCtx) -> Arc<Mutex<FaceTaggerSlot>> {
+    let face_tagger: Arc<Mutex<FaceTaggerSlot>> = Arc::default();
 
     window.on_toggle_ai(|| {
         tracing::info!("AI tagging toggle — wiring for phase 2");
@@ -343,14 +348,64 @@ fn wire_toggles(window: &AppWindow, ctx: &AppCtx) {
         }
     });
 
+    // "Lost": relayed photos no device can supply any more. Same reasoning as
+    // "Hide Remote" for filtering the query rather than the model.
+    window.on_toggle_lost_only({
+        let w = ctx.window.clone();
+        let grid = ctx.grid.clone();
+        let current_query = ctx.current_query.clone();
+        let resync_selection = ctx.resync_selection.clone();
+        move || {
+            let Some(w) = w.upgrade() else { return };
+            let on = !w.get_lost_only_on();
+            w.set_lost_only_on(on);
+            current_query.borrow_mut().lost_only = on;
+            grid.load(current_query.borrow().clone());
+            resync_selection();
+        }
+    });
+
+    // The user's decision to give up on lost photos. Tombstoned, so every
+    // paired device drops them too; the database re-checks that each one is
+    // still lost, so a file found again since the grid was drawn survives.
+    window.on_remove_lost_photos({
+        let w = ctx.window.clone();
+        let db = ctx.db.clone();
+        let grid = ctx.grid.clone();
+        let current_query = ctx.current_query.clone();
+        let resync_selection = ctx.resync_selection.clone();
+        move || {
+            let removed = {
+                let guard = maple_db::lock_db(&db);
+                guard.lost_photo_ids().and_then(|ids| guard.remove_lost_photos(&ids))
+            };
+            match removed {
+                Ok(n) => tracing::info!("Removed {n} lost photos"),
+                Err(err) => tracing::warn!("Cannot remove lost photos: {err:#}"),
+            }
+            if let Some(w) = w.upgrade() {
+                w.set_lost_only_on(false);
+            }
+            current_query.borrow_mut().lost_only = false;
+            grid.load(current_query.borrow().clone());
+            resync_selection();
+        }
+    });
+
     window.on_toggle_faces({
         let w = ctx.window.clone();
         let db = ctx.db.clone();
         let face_tagger = face_tagger.clone();
         move || {
             let Some(w) = w.upgrade() else { return };
+            let generation = {
+                let mut slot = face_tagger.lock().unwrap_or_else(|e| e.into_inner());
+                slot.generation += 1;
+                // Dropping the tagger asks it to stop after the current image.
+                slot.tagger = None;
+                slot.generation
+            };
             if w.get_faces_on() {
-                // Stop (signal is implicit — tagger checks stop flag).
                 w.set_faces_on(false);
                 return;
             }
@@ -373,9 +428,9 @@ fn wire_toggles(window: &AppWindow, ctx: &AppCtx) {
                     None,
                 ) {
                     Ok(detector) => {
-                        let tagger = maple_db::spawn_face_tagger(db, detector);
-                        if let Ok(mut g) = face_tagger.lock() {
-                            *g = Some(tagger);
+                        let mut slot = face_tagger.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.generation == generation {
+                            slot.tagger = Some(maple_db::spawn_face_tagger(db, detector));
                         }
                     }
                     Err(e) => tracing::error!("Detect Faces: failed to load model: {e}"),
@@ -383,6 +438,7 @@ fn wire_toggles(window: &AppWindow, ctx: &AppCtx) {
             });
         }
     });
+    face_tagger
 }
 
 /// Fan a theme change out to every secondary window that may be open.
@@ -419,15 +475,21 @@ fn wire_export(window: &AppWindow, ctx: &AppCtx) {
                 maple_db::SearchOrder::AddedDesc
             };
             let local_only = current_query.borrow().local_only;
-            let (name, members) = {
+            let snapshot = {
                 let g = maple_db::lock_db(&db);
-                let name = g.collection_by_id(cid).ok().flatten().map(|c| c.name).unwrap_or_default();
-                let members = g.collection_export_members(cid, order, false).unwrap_or_else(|e| {
-                    tracing::error!("export: could not list collection {cid}: {e}");
-                    Vec::new()
-                });
-                (name, members)
+                export::setup::collection_snapshot(g.collection_by_id(cid), || {
+                    g.collection_export_members(cid, order, false)
+                })
             };
+            let (name, members) = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    tracing::warn!("Failed to prepare collection {cid} for export: {err:#}");
+                    win.set_export_read_error(err.to_string().into());
+                    return;
+                }
+            };
+            win.set_export_read_error(Default::default());
             // In select-mode the ticks describe a subset only when they are
             // not simply mirroring this collection's own membership.
             let selected = (win.get_library_select_mode() && select_target.get() != Some(cid))
@@ -458,11 +520,12 @@ fn wire_export(window: &AppWindow, ctx: &AppCtx) {
 fn wire_secondary_windows(window: &AppWindow, ctx: &AppCtx) {
     window.on_settings_clicked({
         let db = ctx.db.clone();
+        let cache = ctx.cache.clone();
         let sync = ctx.sync.clone();
         let w = ctx.window.clone();
         move || {
             let is_dark = w.upgrade().map(|w| w.get_dark()).unwrap_or(false);
-            settings_window::open(db.clone(), sync.clone(), is_dark);
+            settings_window::open(db.clone(), cache.clone(), sync.clone(), is_dark);
         }
     });
     window.on_tag_faces_clicked({

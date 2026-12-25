@@ -4,6 +4,7 @@
 //! Phase 0: Config struct only.
 
 mod seen;
+mod settings_file;
 mod staging;
 pub mod sync;
 
@@ -182,7 +183,7 @@ pub struct FaceSettings {
     /// Accepts: `"cpu"` (default), `"cuda:N"` (NVIDIA GPU index N),
     /// `"tensorrt:N"` (TensorRT, fastest for fixed-shape models).
     /// GPU devices only take effect on a binary built with the `gpu` Cargo
-    /// feature (see `maple-db/Cargo.toml`) and a CUDA-enabled ONNX Runtime on
+    /// feature (see `maple-embed/Cargo.toml`) and a CUDA-enabled ONNX Runtime on
     /// `ORT_DYLIB_PATH`; on the default `cpu` build this always falls back to
     /// CPU regardless of this setting.
     #[serde(default = "FaceSettings::default_device")]
@@ -817,31 +818,50 @@ impl Settings {
         Self::load_from(&settings_path())
     }
 
-    /// Load settings from a specific path.
-    ///
-    /// If the file doesn't exist, the bundled `defaults.toml` is written
-    /// to disk so the user can discover and edit every available setting.
+    /// Load settings for startup, reporting errors before opening a library.
+    pub fn try_load() -> anyhow::Result<Self> {
+        Self::try_load_from(&settings_path())
+    }
+
+    /// Compatibility fallback for callers that can use in-memory defaults.
     pub fn load_from(path: &Path) -> Self {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => {
-                // First boot — seed settings.toml from the bundled defaults.
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, DEFAULTS_TOML);
-                DEFAULTS_TOML.to_owned()
-            }
-        };
-        let mut settings: Self = match toml::from_str(&contents) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("maple: failed to parse settings.toml: {e}\nFalling back to defaults.");
-                Self::default()
-            }
-        };
+        Self::try_load_from(path).unwrap_or_else(|err| {
+            tracing::warn!("{err:#}. Using in-memory defaults.");
+            Self::default()
+        })
+    }
+
+    /// Seed a missing file once. Preserve unreadable or malformed settings.
+    pub fn try_load_from(path: &Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let contents = settings_file::read_or_seed(path)
+            .with_context(|| format!("Cannot read settings at {}", path.display()))?;
+        Self::parse_settings(path, &contents)
+    }
+
+    fn parse_settings(path: &Path, contents: &str) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let mut settings: Self = toml::from_str(contents)
+            .with_context(|| format!("Cannot parse settings at {}", path.display()))?;
         settings.fill_empty_paths();
-        settings
+        Ok(settings)
+    }
+
+    /// Apply a naming change to the latest settings and return the saved
+    /// configuration for move planning. A missing file during an edit is
+    /// an error, since seeding defaults could select a different library.
+    pub fn save_path_template(template: PathTemplateSettings) -> anyhow::Result<Self> {
+        Self::save_path_template_to(&settings_path(), template)
+    }
+
+    fn save_path_template_to(path: &Path, template: PathTemplateSettings) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("Cannot read settings at {}", path.display()))?;
+        let mut settings = Self::parse_settings(path, &contents)?;
+        settings.path_template = template;
+        settings.save_to(path)?;
+        Ok(settings)
     }
 
     /// Persist settings to the default config path.
@@ -849,14 +869,12 @@ impl Settings {
         self.save_to(&settings_path())
     }
 
-    /// Persist settings to a specific path.
+    /// Atomically replace the settings at a specific path.
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use anyhow::Context;
         let toml_str = toml::to_string_pretty(self)?;
-        std::fs::write(path, toml_str)?;
-        Ok(())
+        settings_file::replace(path, &toml_str)
+            .with_context(|| format!("Cannot save settings at {}", path.display()))
     }
 }
 
@@ -1068,6 +1086,30 @@ mod tests {
             Some("maple"),
             "config_dir() must end with 'maple'"
         );
+    }
+
+    #[test]
+    fn naming_edit_requires_readable_settings_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let edit = || Settings::save_path_template_to(&path, PathTemplateSettings {
+            folder: "{YYYY}".into(),
+            filename: "{counter}".into(),
+        });
+        assert!(edit().is_err());
+        assert!(!path.exists());
+        for bytes in [b"debug = \xff".as_slice(), b"[invalid"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(edit().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        std::fs::write(&path, "library_dir = 'photos'\npreview_buffer_size = 7").unwrap();
+        assert_eq!(edit().unwrap().library_dir, PathBuf::from("photos"));
+        let saved = Settings::try_load_from(&path).unwrap();
+        assert_eq!(saved.preview_buffer_size, 7);
+        assert_eq!(saved.path_template.folder, "{YYYY}");
+        assert_eq!(saved.path_template.filename, "{counter}");
     }
 
     #[test]
